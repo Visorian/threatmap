@@ -166,12 +166,13 @@ members = ["service:**"]
 
 - An accept entry in a repository's own `.threatmap-checks.toml` applies only to findings from that file's rules and built-in findings citing that repository, so one repository cannot accept findings for another.
 - An entry holding no finding fails the check as stale.
-- An unresolved site's ID includes its enclosing functions. Identical sites inside the same function receive `.2`, `.3`, and so on in order. To accept all of them, write the base ID without the numeric suffix and set `count` to the expected count. Matching a different number of findings fails the check as loose.
+- An unresolved site's ID includes its enclosing functions. Identical sites inside the same function receive `.2`, `.3`, and so on in order. To accept all of them, write the base ID without the numeric suffix and set `count` to the expected count. Matching a different number of findings fails the check as loose. Sites beyond the approved count remain active. New excess sites fail `diff --fail-on-new`.
 - Entries starting with `hidden:` apply only to hidden evidence in `threatmap diff`.
 - `owner` names the accountable team or person. A quoted `expires = "YYYY-MM-DD"` requires an owner. Existing entries without a deadline remain valid.
 - At midnight UTC on the expiry date, the entry stops suppressing the finding even under `--baseline`. Required findings count against `diff --fail-on-new` and `impact --fail-on-new` even if both revisions have the same code. Both use the base policy, so a PR cannot renew its own exception. Run checks regularly even when no code changes.
 - Optional `evidence` pins an accept entry to file or caller digests so the accept lapses automatically when underlying code changes. See [Accept evidence](evidence.md).
-- `--baseline` accepts rule findings as well, which helps during initial adoption.
+- `--baseline` accepts rule findings during initial adoption. It cannot suppress a lapsed exception, including one whose evidence changed.
+- A shared call has a separate finding ID for each service responsible for the call. Review these IDs when upgrading. An acceptance for one importer leaves a new importer subject to the same rule.
 
 ## Mapping a threat model to checks
 

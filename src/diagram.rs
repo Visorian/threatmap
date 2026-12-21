@@ -361,22 +361,31 @@ fn build(a: &Args, w: &World, checks: &checks::Checks, model: &[Section]) -> Res
     }
 
     let report = w.report(checks, false)?;
-    // A one-line route can also be the site of an outgoing call. Its call finding
-    // must not become a finding on the route's incoming connection.
+    // A single line can call several targets, and a shared client can run in
+    // several services. Only guard findings belong to the route itself.
     let guards: BTreeSet<_> = checks
         .rules
         .iter()
         .filter(|rule| rule.kind == checks::Kind::Guarded)
         .map(checks::Rule::name)
         .collect();
-    let mut by_site: BTreeMap<(bool, &Cite), Vec<&Item>> = BTreeMap::new();
+    let mut by_route: BTreeMap<&Cite, Vec<&Item>> = BTreeMap::new();
+    let mut by_call: BTreeMap<_, Vec<&Item>> = BTreeMap::new();
     for item in report.sections.iter().flat_map(|s| &s.items) {
-        let guard = item
+        if item
             .rule
             .as_ref()
-            .is_some_and(|(name, _)| guards.contains(name));
-        for (_, c) in &item.cites {
-            by_site.entry((guard, c)).or_default().push(item);
+            .is_some_and(|(name, _)| guards.contains(name))
+        {
+            for (_, c) in &item.cites {
+                by_route.entry(c).or_default().push(item);
+            }
+        }
+        for (from, to, owner) in &item.calls {
+            by_call
+                .entry((*from, *to, owner.as_deref()))
+                .or_default()
+                .push(item);
         }
     }
     for call in checks::calls(w) {
@@ -384,7 +393,7 @@ fn build(a: &Args, w: &World, checks: &checks::Checks, model: &[Section]) -> Res
             continue;
         }
         let mut callers = match checks::subject(w.node(call.from)) {
-            Some((class, name)) => vec![d.node(&zones, class, name)],
+            Some((class, name)) => vec![(d.node(&zones, class, name), None)],
             None => w
                 .runs_in(call.from)
                 .into_iter()
@@ -394,11 +403,11 @@ fn build(a: &Args, w: &World, checks: &checks::Checks, model: &[Section]) -> Res
                         .get(&call.from)
                         .is_none_or(|names| names.contains(s.as_str()))
                 })
-                .map(|s| d.node(&zones, Class::Service, s))
+                .map(|s| (d.node(&zones, Class::Service, s), Some(s.as_str())))
                 .collect(),
         };
         if callers.is_empty() {
-            callers.push(d.unknown("caller"));
+            callers.push((d.unknown("caller"), None));
         }
         // A request may resolve through an operation or re-export to a service route.
         let target = call
@@ -416,19 +425,22 @@ fn build(a: &Args, w: &World, checks: &checks::Checks, model: &[Section]) -> Res
             Some(p) => format!("{} {p}", node.method.as_deref().unwrap_or("*")),
             None => node.name.clone().unwrap_or_else(|| node.kind.clone()),
         };
-        for from in callers {
+        for (from, owner) in callers {
             let edge = d.edges.entry((from, to.clone())).or_default();
             edge.labels.insert(route.clone());
-            for (_, c) in &call.cites {
-                let mut refs = BTreeSet::new();
-                for site in [(false, c), (true, &node.cite)] {
-                    for item in by_site.get(&site).into_iter().flatten() {
-                        edge.notes.insert(finding(item));
-                        if let Some((_, Some(ids))) = &item.rule {
-                            refs.extend(ids.split(',').map(str::trim));
-                        }
-                    }
+            let mut refs = BTreeSet::new();
+            let findings = [
+                by_call.get(&(call.from, call.to, None)),
+                owner.and_then(|s| by_call.get(&(call.from, call.to, Some(s)))),
+                by_route.get(&node.cite),
+            ];
+            for item in findings.into_iter().flatten().flatten() {
+                edge.notes.insert(finding(item));
+                if let Some((_, Some(ids))) = &item.rule {
+                    refs.extend(ids.split(',').map(str::trim));
                 }
+            }
+            for (_, c) in &call.cites {
                 let mut matched = Vec::new();
                 for s in model.iter().filter(|s| !s.retired()) {
                     if refs.iter().any(|id| s.matches_ref(id))

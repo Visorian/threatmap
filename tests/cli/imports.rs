@@ -250,15 +250,85 @@ fn shared_code_runs_in_each_service_that_imports_it_and_in_no_other() {
     assert_eq!(
         ids,
         [
-            format!("rule:shop/ledger:violation:{CALL}"),
-            format!("rule:shop/plaza:violation:{CALL}"),
+            format!("rule:shop/ledger:violation:service:ledger:{CALL}"),
+            format!("rule:shop/plaza:violation:service:plaza:{CALL}"),
         ],
         "{r}"
     );
-    let what = r["rules"]["items"][0]["what"].as_str().unwrap();
+    for item in r["rules"]["items"].as_array().unwrap() {
+        let service = item["rule"]
+            .as_str()
+            .unwrap()
+            .strip_prefix("shop/")
+            .unwrap();
+        assert!(
+            item["what"]
+                .as_str()
+                .unwrap()
+                .contains(&format!("(shared code that {service} imports) calls")),
+            "{item}"
+        );
+    }
+}
+
+#[test]
+fn a_new_importer_never_inherits_a_shared_call_baseline_or_acceptance() {
+    let tmp = TempDir::new("imports-new-owner");
+    let repo = tmp.path("shop");
+    let checks = r#"[[rules]]
+id = "direct"
+kind = "forbid"
+from = ["service:ledger", "service:billing"]
+to = ["service:vault"]
+
+[[rules]]
+id = "flows"
+kind = "only"
+reach = "flows"
+allow = ["service:plaza"]
+to = ["service:vault"]
+"#;
+    let base = shared_shop(&repo, checks, &[]);
+    let (_, before) = report(&["--repo", &p(&repo)]);
+    let prior = rule_ids(&before);
+    assert_eq!(prior.len(), 2, "{before}");
+    let baseline = tmp.path("baseline.json");
+    std::fs::write(&baseline, before.to_string()).unwrap();
+    let accepted: String = prior
+        .iter()
+        .map(|id| format!("\n[[accept]]\nid = \"{id}\"\nreason = \"reviewed ledger access\"\n"))
+        .collect();
+    write(
+        &repo,
+        ".threatmap-checks.toml",
+        &format!("{checks}{accepted}"),
+    );
+    write(
+        &repo,
+        "services/billing/middleware/secret.ts",
+        "import { readSecret } from '../../../packages/sdk/src/vault'\n\nexport default defineEventHandler(async () => await readSecret())\n",
+    );
+    let head = commit_all(&repo, "billing imports the shared call");
+    // The old baseline and the acceptance each cover only the ledger call.
+    let (code, r) = report(&["--repo", &p(&repo), "--baseline", &p(&baseline)]);
+    assert_eq!(code, 1, "{r}");
+    assert_eq!(listed(&r, "rules", "accepted"), prior);
+    assert_eq!(
+        rule_ids(&r),
+        [
+            format!("rule:shop/direct:violation:service:billing:{CALL}"),
+            format!("rule:shop/flows:violation:service:billing:{CALL}"),
+        ],
+        "{r}"
+    );
+    let (code, changes) = super::diff_checks::diff(&repo, &base, &head);
+    assert_eq!(code, 1, "{changes}");
     assert!(
-        what.contains("(shared code that ledger, plaza import) calls"),
-        "{what}"
+        changes["edges"].as_array().unwrap().iter().any(|e| {
+            let what = e["what"].as_str().unwrap();
+            e["change"] == "added" && what.starts_with("runs-in") && what.contains("billing")
+        }),
+        "{changes}"
     );
 }
 
@@ -665,11 +735,11 @@ fn shared_code_runs_in_every_service_one_of_whose_modules_imports_it() {
         assert_eq!(code, 1, "{r}");
         let mut ids = vec![
             "rule:shop/billing:violation:allows:shop:billing->vault".to_string(),
-            format!("rule:shop/billing:violation:{shared}"),
-            format!("rule:shop/ledger:violation:{shared}"),
+            format!("rule:shop/billing:violation:service:billing:{shared}"),
+            format!("rule:shop/ledger:violation:service:ledger:{shared}"),
         ];
         if plaza {
-            ids.push(format!("rule:shop/plaza:violation:{shared}"));
+            ids.push(format!("rule:shop/plaza:violation:service:plaza:{shared}"));
         }
         assert_eq!(rule_ids(&r), ids, "{r}");
         // billing's allowance has its call, and no shared code is left without a service.
@@ -962,7 +1032,7 @@ fn a_call_inside_an_operation_a_shared_package_defines_runs_in_the_importing_ser
     assert_eq!(
         rule_ids(&r),
         [
-            "rule:shop/billing:violation:shop:operation:defined:packages/sdk:sdk_sync->shop:route:services/vault/routes/secret.get.ts"
+            "rule:shop/billing:violation:service:billing:shop:operation:defined:packages/sdk:sdk_sync->shop:route:services/vault/routes/secret.get.ts"
         ],
         "{r}"
     );
@@ -1106,7 +1176,9 @@ fn an_only_rule_bars_shared_code_a_service_it_does_not_allow_imports() {
         shop(&repo, CONVENTIONS, &["plaza", "billing"], &files, only);
         let (_, r) = report(&["--repo", &p(&repo)]);
         let expected: Vec<String> = if billing {
-            vec![format!("rule:shop/plaza-only:violation:{shared}")]
+            vec![format!(
+                "rule:shop/plaza-only:violation:service:billing:{shared}"
+            )]
         } else {
             Vec::new()
         };
