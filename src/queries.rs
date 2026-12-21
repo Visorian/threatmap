@@ -134,26 +134,25 @@ pub fn run(raw: &[String]) -> Result<()> {
 
     if let Some(qfile) = a.opt("questions") {
         for q in read_jsonl::<Authored>(Path::new(qfile))? {
-            let relevant: Vec<String> = q
+            // Authored labels measure coverage even when the corpus omitted every answer.
+            let missing = q
                 .relevant_files
                 .iter()
-                .filter(|p| indexed.contains(*p))
-                .cloned()
-                .collect();
-            if relevant.len() < q.relevant_files.len() {
+                .filter(|p| !indexed.contains(*p))
+                .count();
+            if missing > 0 {
                 eprintln!(
-                    "{}: {} of {} relevant files not indexed",
+                    "{}: {missing} of {} relevant files not indexed",
                     q.id,
-                    q.relevant_files.len() - relevant.len(),
                     q.relevant_files.len()
                 );
             }
-            if !relevant.is_empty() {
+            if !q.relevant_files.is_empty() {
                 queries.push(Query {
                     id: q.id,
                     set: q.category,
                     text: q.question,
-                    relevant,
+                    relevant: q.relevant_files,
                     parent: None,
                     scope: None,
                 });
