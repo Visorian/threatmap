@@ -79,7 +79,7 @@ Each [release](https://github.com/Visorian/threatmap/releases/latest) includes t
 | `threatmap-x86_64-linux` | `cargo build --release --locked` | All commands |
 | `threatmap-ci-x86_64-linux` | `cargo build --release --locked --no-default-features` | `graph`, `flows`, `diff`, `init`, `model`, `diagram`, `impact` and `evidence` |
 
-Run `threatmap <command> --help` for options. Exit code `0` means success and `2` means an error. Exit code `1` signals a failed check, a model review gap or an unmatched evidence selector. For `diff` and `impact`, use `--fail-on-new` to fail on new findings.
+Run `threatmap <command> --help` for options. Exit code `0` means success and `2` means an error. Exit code `1` signals a failed check, a model review gap or an unmatched evidence selector. For `diff` and `impact`, use `--fail-on-new` to fail on new findings. With a target model and required rules in place, [`impact --strict --json`](docs/impact.md#gate-a-pull-request) also stops for incomplete scans and boundary changes. Check availability with `threatmap impact --help` when using a pinned release.
 
 ## Documentation
 

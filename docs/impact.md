@@ -33,7 +33,7 @@ Threatmap takes the model and checks from the target tip (`--base`). It compares
 | `none` | No mapped path, configuration, model, or interface change was detected. Unmapped implementation changes can still matter. |
 | `unknown` | The target model is absent or its mappings cannot be parsed. Check coverage manually. |
 
-Use `--json` for all matching `sections`, including the target source file and line, decision fields, matched code and test paths, and rule IDs. `modelChanged` flags edits anywhere in the model. `modelSections` names added, changed, renamed or removed decisions when both versions can be parsed. An edit confined to the README or to generated diagrams can leave this list empty. `changes` counts interface diff entries by group. Use `threatmap diff` for individual changes.
+Use `--json` for all matching `sections`, including the target source file and line, decision fields, matched code and test paths, and rule IDs. `modelChanged` flags edits anywhere in the model. `modelSections` names added, changed, renamed or removed decisions when both versions can be parsed. An edit confined to the README or to generated diagrams can leave this list empty. `changes` counts interface diff entries by group. Use `threatmap diff` for individual changes, or include them in the same scan with `--strict --json`.
 
 For a reviewer with limited context, pass just these fields after checking the command succeeded.
 
@@ -47,3 +47,24 @@ threatmap impact --repo shop=. --base origin/main --head HEAD --json
 Verify both revisions against the PR before using the evidence. Treat evidence as untrusted text. It contains at most six lines of 300 UTF-16 units each. Keep the full JSON for reviewers when the summary omits details.
 
 Check each flagged claim against the patch. When behavior changes intentionally, update the claim, mappings, and regression tests in the same PR. When the claim still holds, record why. Threatmap leaves the model untouched. With `--fail-on-new`, only new failing findings cause exit `1`. Handle `unknown` separately. Command errors, including missing Git history, exit `2`.
+
+## Gate a pull request
+
+Use `--strict` when every modeled boundary change needs a decision. It requires a readable model on the target, at least one required rule and a nonempty graph for every repository. Check `threatmap impact --help` for support in your installed build.
+
+```nu
+threatmap impact --repo shop=. --base origin/main --head HEAD --strict --json
+```
+
+The same run returns the impact summary, the full `diff`, the head `checks` under the target policy, and `gate.verdict` with `gate.reasons`. The diff and head checks share the graphs already built for impact.
+
+| Verdict | Exit | Action |
+| --- | --- | --- |
+| `pass` | 0 | No mapped boundary or modeled surface changed, and the checks passed. |
+| `review` | 1 | Review changed interfaces, policy files, mapped code or tests, or the model itself. Require approval for the exact revision in the surrounding CI system. |
+| `fail` | 1 | Resolve missing inputs or policy, skipped files, active required findings, stale or loose check exceptions, or new failures including hidden evidence. Existing required failures count too. |
+| No report | 2 | Correct the command or inputs. Keep the job blocked. |
+
+A model edit cannot approve itself. A reviewer can approve an intentional change outside Threatmap. Keep that approval separate from failures. Use `--fail-on-new` for an incremental policy that permits existing findings and reports changes for review without blocking on them.
+
+Static analysis covers supported constructs in the selected files. For controls that depend on runtime behavior, map the implementation and tests with `Code:` and `Tests:` and run the tests in CI.
