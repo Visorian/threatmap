@@ -1060,14 +1060,19 @@ fn mcp_serves_named_workspaces_and_answers_interfaces_as_flows_does() {
     assert_eq!(section_capped["items"].as_array().unwrap().len(), 1);
     drop(mcp);
 
-    // A workspace without a graph is left out with a note; the others still answer.
+    // Missing workspaces invalidate checks, but the available graphs remain searchable.
     let empty = tmp.path("empty-ws");
     std::fs::create_dir_all(&empty).unwrap();
     let mut args = args.clone();
     let spec = format!("empty={}", empty.display());
     args.extend(["--db", spec.as_str()]);
     let mut mcp = super::mcp::Mcp::start_with(&args, &tmp);
-    let r = mcp.call("interfaces", serde_json::json!({ "check": true }));
+    let err = mcp.call_fails("interfaces", serde_json::json!({ "check": true }));
+    assert!(err.contains("empty left out"), "{err}");
+    let r = mcp.call(
+        "interfaces",
+        serde_json::json!({ "from": "cli:order fetch" }),
+    );
     let notes = r["structuredContent"]["notes"].as_array().unwrap();
     assert!(
         notes.len() == 1 && notes[0].as_str().unwrap().starts_with("empty left out"),

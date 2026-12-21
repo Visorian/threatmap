@@ -151,7 +151,7 @@ struct InterfacesArgs {
     /// unresolved call sites and the findings of the repositories' checks rules, the routes a
     /// `guarded` rule finds without a declared guard included. Each finding has a status
     /// (violation or unproven), an enforcement (required or advisory) and a state (active, or
-    /// accepted with its reason).
+    /// accepted with its reason). A check requires every configured workspace to load.
     #[serde(default)]
     check: bool,
     /// Most links to return, in flow order, or items per section of the consistency report;
@@ -370,11 +370,14 @@ impl Inner {
             .iter()
             .map(|s| (s.name.clone(), s.dir.clone()))
             .collect();
-        // A workspace without a graph of the current rules is left out, not the whole answer.
+        // Browsing can show partial results. A missing graph or policy invalidates a check.
         let (repos, notes) =
             flows::load_available(&workspaces, args.check && self.checks.is_none());
         if repos.is_empty() {
             bail!("no workspace has an interface graph: {}", notes.join("; "));
+        }
+        if args.check && !notes.is_empty() {
+            bail!("incomplete interface check: {}", notes.join("; "));
         }
         let checks = if args.check {
             flows::checks_of(self.checks.as_deref(), &repos)?
