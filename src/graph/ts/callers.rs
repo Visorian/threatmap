@@ -8,7 +8,8 @@ use super::{
 };
 use crate::graph::config::is_below;
 use crate::graph::{
-    Found, Grep, Reference, SCRIPT_EXTS, TsConfigs, has_word, names_stem, quotes_stem, unescape,
+    Found, Grep, Mentions, Reference, SCRIPT_EXTS, TsConfigs, has_word, names_stem, quotes_stem,
+    unescape,
 };
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -322,20 +323,41 @@ impl<'m> Ctx<'m> {
     /// escape and a pinned one with a loader leak as well. Computed member access (`m[k]`) is no
     /// use it reads.
     pub fn references(&self, wanted: &[(&str, &str)], grep: Grep) -> anyhow::Result<Found> {
+        // Search unparsed files in one batch across selectors. Each target still gets a
+        // separate reachability pass, so a mention pins only the functions it can reach.
         let mut out = Found::new();
+        let mut targets = Vec::new();
+        let mut words = Mentions::new();
+        let mut stems = Mentions::new();
         for &(path, function) in wanted {
             let key = (path.to_string(), function.to_string());
-            let found = match self.function_named(path, function) {
-                Ok(target) => Ok(Search::new(self, target).run(grep)?),
-                Err(why) => Err(why),
-            };
-            out.insert(key, found);
+            match self.function_named(path, function) {
+                Ok((target, names)) => {
+                    for name in &names {
+                        words.entry(name.clone()).or_default();
+                    }
+                    stems.entry(stem(&self.mods[target.0].path)).or_default();
+                    targets.push((key, target, names));
+                }
+                Err(why) => {
+                    out.insert(key, Err(why));
+                }
+            }
+        }
+        grep(&mut words, &mut stems, &|p| self.by_path.contains_key(p))?;
+        for (key, target, names) in targets {
+            let refs = Search::new(self, target, names).run(&words, &mut stems, grep)?;
+            out.insert(key, Ok(refs));
         }
         Ok(out)
     }
 
-    /// The function `callers:<path>#<name>` names (see [`Ctx::references`]).
-    fn function_named(&self, path: &str, name: &str) -> Result<Declared, String> {
+    /// The function `callers:<path>#<name>` names and its exported names.
+    fn function_named(
+        &self,
+        path: &str,
+        name: &str,
+    ) -> Result<(Declared, BTreeSet<String>), String> {
         let &m = self
             .by_path
             .get(path)
@@ -362,14 +384,15 @@ impl<'m> Ctx<'m> {
                 decl.1, self.mods[decl.0].path
             ));
         }
-        if self.export_names(&decl).is_empty() && commonjs(&self.mods[decl.0]) {
+        let names = self.export_names(&decl);
+        if names.is_empty() && commonjs(&self.mods[decl.0]) {
             return Err(format!(
                 "names `{}` of {}, which the module exports through CommonJS alone; evidence \
                  follows ESM exports (export function, export const, export default, export {{ }})",
                 decl.1, self.mods[decl.0].path
             ));
         }
-        Ok(decl)
+        Ok((decl, names))
     }
 
     /// Whether module `m` declares `name` at its top level as a function declaration or a
@@ -623,7 +646,10 @@ impl<'m> ImportScope<'_, 'm> {
                 "property_identifier"
                 | "shorthand_property_identifier"
                 | "shorthand_property_identifier_pattern"
-                | "private_property_identifier" => h.escaped |= text(n).contains('\\'),
+                | "private_property_identifier" => {
+                    h.loader |= text(n) == "createRequire";
+                    h.escaped |= text(n).contains('\\');
+                }
                 _ => {}
             }
         }
@@ -899,7 +925,7 @@ struct Search<'c, 'm> {
 }
 
 impl<'c, 'm> Search<'c, 'm> {
-    fn new(cx: &'c Ctx<'m>, target: Declared) -> Self {
+    fn new(cx: &'c Ctx<'m>, target: Declared, names: BTreeSet<String>) -> Self {
         let n = cx.mods.len();
         let mut autos: HashMap<&'m str, Vec<usize>> = HashMap::new();
         let mut auto_names: HashMap<&'m str, BTreeSet<String>> = HashMap::new();
@@ -913,7 +939,6 @@ impl<'c, 'm> Search<'c, 'm> {
                 );
             }
         }
-        let names = cx.export_names(&target);
         let stems = BTreeSet::from([stem(&cx.mods[target.0].path)]);
         Self {
             cx,
@@ -931,7 +956,12 @@ impl<'c, 'm> Search<'c, 'm> {
     }
 
     /// The records of the function's candidates, sorted.
-    fn run(mut self, grep: Grep) -> anyhow::Result<Vec<Reference>> {
+    fn run(
+        mut self,
+        words: &Mentions,
+        stems: &mut Mentions,
+        grep: Grep,
+    ) -> anyhow::Result<Vec<Reference>> {
         let n = self.cx.mods.len();
         self.candidate[self.target.0] = true;
         let mut names = self.names.clone();
@@ -940,11 +970,28 @@ impl<'c, 'm> Search<'c, 'm> {
             let mut changed = false;
             let new: BTreeSet<String> = self.stems.difference(&grepped).cloned().collect();
             if !new.is_empty() || !names.is_empty() {
-                let by_path = &self.cx.by_path;
-                for (path, oid) in grep(&names, &new, &|p| by_path.contains_key(p))? {
-                    if !self.unparsed.contains_key(&path) {
-                        self.stems.insert(stem(&path));
-                        self.unparsed.insert(path, oid);
+                // Re-exports and escaping values can introduce more leaking modules.
+                // Cache their stem matches for later selectors too, including misses.
+                let mut missing = Mentions::new();
+                for s in &new {
+                    if !stems.contains_key(s) {
+                        missing.insert(s.clone(), Vec::new());
+                    }
+                }
+                if !missing.is_empty() {
+                    grep(&mut Mentions::new(), &mut missing, &|p| {
+                        self.cx.by_path.contains_key(p)
+                    })?;
+                    stems.append(&mut missing);
+                }
+                for (path, oid) in names
+                    .iter()
+                    .flat_map(|n| &words[n])
+                    .chain(new.iter().flat_map(|s| &stems[s]))
+                {
+                    if !self.unparsed.contains_key(path) {
+                        self.stems.insert(stem(path));
+                        self.unparsed.insert(path.clone(), oid.clone());
                         changed = true;
                     }
                 }
@@ -1678,6 +1725,7 @@ fn stem(path: &str) -> String {
 /// `import.meta.glob`.
 fn may_load(src: &str) -> bool {
     src.contains("require")
+        || src.contains("createRequire")
         || src.contains("import.meta")
         || src
             .match_indices("import")

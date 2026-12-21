@@ -519,7 +519,7 @@ fn a_wrapper_call_is_cited_at_its_caller_with_the_callers_arguments() {
 }
 
 #[test]
-fn a_call_to_a_reexporting_route_links_the_handler_it_reexports() {
+fn a_call_retains_the_requested_route_and_its_reexported_handler() {
     let tmp = TempDir::new("graph-reexport");
     let repo = tmp.path("shop");
     platform(&repo);
@@ -540,13 +540,45 @@ fn a_call_to_a_reexporting_route_links_the_handler_it_reexports() {
     assert_eq!(r[0]["dst"], route(ORDER_GET));
     let e = g.edges("invoke.client", "services/gateway/routes/v2.get.ts");
     assert_eq!(e.len(), 1, "{e:?}");
-    assert_eq!(e[0]["dst"], route(ORDER_GET));
-    assert!(
-        e[0]["detail"]
-            .as_str()
-            .unwrap()
-            .contains("which re-exports this handler")
+    assert_eq!(e[0]["dst"], r[0]["src"]);
+}
+
+#[test]
+fn dapr_invocation_urls_can_be_local_or_imported_constants() {
+    let tmp = TempDir::new("graph-dapr-constants");
+    let repo = tmp.path("shop");
+    platform(&repo);
+    let local = "services/gateway/routes/local.get.ts";
+    let imported = "services/gateway/routes/imported.get.ts";
+    write(
+        &repo,
+        local,
+        "export default defineEventHandler(async () => {
+  const url = 'http://localhost:3500/v1.0/invoke/orders/method/order/42'
+  await fetch('/metrics')
+  return await fetch(url)
+})
+",
     );
+    write(
+        &repo,
+        "services/gateway/lib/urls.ts",
+        "export const orderUrl = '/v1.0/invoke/orders/method/order/42'\n",
+    );
+    write(
+        &repo,
+        imported,
+        "import { orderUrl } from '../lib/urls'\nexport default defineEventHandler(() => fetch(orderUrl))\n",
+    );
+    commit_all(&repo, "request local and imported Dapr URLs");
+    let g = Lines::of(&repo);
+    for (file, line) in [(local, 4), (imported, 2)] {
+        let calls = g.edges("invoke.dapr-url", file);
+        assert_eq!(calls.len(), 1, "{file}: {calls:?}");
+        assert_eq!(calls[0]["dst"], route(ORDER_GET));
+        assert_eq!(calls[0]["lines"], serde_json::json!([line, line]));
+        assert!(!g.unresolved.iter().any(|u| u["file"] == file));
+    }
 }
 
 #[test]
@@ -595,6 +627,76 @@ fn an_operation_links_the_route_serving_it_and_the_calls_it_makes() {
             Some("operation:defined:gateway:fetchOrder"),
             Some(route(ORDER_GET).as_str())
         )
+    );
+}
+
+#[test]
+fn diff_tracks_changes_inside_imported_operation_scope_arrays() {
+    use super::diff_checks::{diff, group};
+    let tmp = TempDir::new("graph-scope-constants");
+    let repo = tmp.path("shop");
+    platform(&repo);
+    let scopes = "services/gateway/lib/scopes.ts";
+    write(
+        &repo,
+        "services/gateway/lib/operations.ts",
+        "import { roles } from './scopes'
+export const getOrder = defineEndpoint({
+  name: 'fetchOrder', needs: roles,
+  method: 'GET', path: '/public/orders/{orderId}',
+})
+",
+    );
+    write(
+        &repo,
+        scopes,
+        "const role = 'order:view'\nexport const roles = [role] as const\n",
+    );
+    let base = commit_all(&repo, "require an order scope");
+    write(&repo, scopes, "export const roles = [] as const\n");
+    let head = commit_all(&repo, "remove the required scope");
+    let (_, d) = diff(&repo, &base, &head);
+    let changes = group(&d, "operations");
+    assert_eq!(changes.len(), 1, "{d}");
+    assert_eq!(changes[0].0, "changed");
+    assert!(changes[0].1.contains("scopes []"), "{changes:?}");
+    assert!(
+        changes[0].1.contains("scopes ['order:view']"),
+        "{changes:?}"
+    );
+}
+
+#[test]
+fn dynamic_operation_scopes_are_reported_at_the_option() {
+    let tmp = TempDir::new("graph-dynamic-scopes");
+    let repo = tmp.path("shop");
+    super::checks::init(&repo, PLATFORM_CONVENTIONS);
+    super::checks::service(&repo, "gateway");
+    let file = "services/gateway/routes/current.get.ts";
+    write(
+        &repo,
+        file,
+        "export default defineEndpoint({
+  name: 'current', method: 'GET', path: '/current',
+  needs: [readRole()],
+})
+",
+    );
+    commit_all(&repo, "compute the required role at runtime");
+    let g = Lines::of(&repo);
+    let site = g
+        .unresolved
+        .iter()
+        .find(|u| u["rule"] == "operation.define" && u["file"] == file)
+        .expect("an unreadable scope requires review");
+    assert_eq!(site["lines"], serde_json::json!([3, 3]));
+    assert_eq!(
+        site["reason"],
+        "cannot resolve the operation's scopes at \"needs\""
+    );
+    assert_eq!(
+        g.node("operation:defined:gateway:current")["path"],
+        "/current"
     );
 }
 

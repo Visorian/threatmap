@@ -229,12 +229,18 @@ pub fn run(raw: &[String]) -> Result<()> {
     let loaded = conventions::load(repo, &sha, a.opt("conventions"))?;
     let conv = &loaded.conv;
     eprintln!("conventions: {}", loaded.describe());
-    let (blobs, all_paths, skipped) = tracked_blobs(
+    let crate::checkout::Tracked {
+        blobs,
+        paths: all_paths,
+        skipped,
+        coverage,
+    } = tracked_blobs(
         repo,
         &sha,
         max_file,
         conv,
         Some(&|p| included(p, tests, conv)),
+        None,
     )?;
     for p in &skipped {
         eprintln!("skipping {p}: path is not UTF-8");
@@ -244,13 +250,20 @@ pub fn run(raw: &[String]) -> Result<()> {
     let mut rows = Vec::new();
     let mut n_files = 0;
     let mut graph_files = Vec::new();
-    for (b, bytes) in blobs.iter().zip(contents) {
-        if graph::wanted(&b.path, conv) {
+    for (b, mut bytes) in blobs.iter().zip(contents) {
+        let wanted = graph::wanted(&b.path, conv);
+        if wanted || graph::guard::middleware(&b.path, conv) {
             graph_files.push(graph::SourceFile::new(
                 b.path.clone(),
                 b.oid.clone(),
-                String::from_utf8_lossy(&bytes).into_owned(),
-                b.read,
+                if !wanted {
+                    Vec::new()
+                } else if b.indexed {
+                    bytes.clone()
+                } else {
+                    std::mem::take(&mut bytes)
+                },
+                wanted && b.read,
             ));
         }
         if !b.indexed {
@@ -281,6 +294,7 @@ pub fn run(raw: &[String]) -> Result<()> {
         &graph_files.iter().collect::<Vec<_>>(),
         threads,
         conv,
+        coverage,
     );
     drop(graph_files);
     eprintln!(

@@ -1473,7 +1473,83 @@ fn a_load_by_template_variable_or_create_require_changes_the_callers_digest() {
                 "await lib.send('vault', '/secret')",
             ),
         ),
+        (
+            "createRequire without import.meta",
+            at_b(
+                "import { createRequire } from 'node:module'\nconst load = createRequire(__filename)\nconst lib = load('../lib/send')",
+                "await lib.send('vault', '/secret')",
+            ),
+        ),
+        (
+            "namespace createRequire",
+            at_b(
+                "import * as nodeModule from 'node:module'\nconst load = nodeModule.createRequire(__filename)\nconst lib = load('../lib/send')",
+                "await lib.send('vault', '/secret')",
+            ),
+        ),
     ]);
+}
+
+#[test]
+fn callers_share_a_search_only_when_unparsed_scripts_remain() {
+    let tmp = TempDir::new("evidence-batch");
+    let quiet = "callers:services/plaza/lib/quiet.ts#quiet";
+    let (repo, base, _, checks) = pinned_on(
+        &tmp,
+        &[CALLERS, REGISTERED, quiet],
+        &[
+            ("services/plaza/lib/register.ts", REGISTER),
+            (
+                "services/plaza/lib/quiet.ts",
+                "export function quiet() {}\n",
+            ),
+            (
+                "services/plaza/lib/types.d.ts",
+                "declare function send(): void\n",
+            ),
+        ],
+    );
+    let mixed = change(
+        &repo,
+        &base,
+        &[
+            (
+                "services/plaza/components/send.vue",
+                r"<script>s\u0065nd(); unquiet()</script>",
+            ),
+            (
+                "services/plaza/components/register.vue",
+                "<script>import * as api from '../lib/register'</script>",
+            ),
+        ],
+    );
+    for (rev, limit) in [(&base, 0), (&mixed, 1)] {
+        let at = format!("{}@{rev}", p(&repo));
+        let trace = tmp.path(&format!("git-{rev}"));
+        let output = plain(&["evidence", "--repo", &at, "--checks", &p(&checks)])
+            .env("GIT_TRACE", &trace)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let commands = std::fs::read_to_string(trace).unwrap();
+        let searches = commands
+            .lines()
+            .filter(|l| l.contains("git grep ") && l.contains("*.vue"))
+            .count();
+        assert!(searches <= limit, "{commands}");
+        let out = String::from_utf8(output.stdout).unwrap();
+        if rev == &mixed {
+            assert!(out.contains("send.vue pinned by blob"), "{out}");
+            assert!(out.contains("register.vue pinned by blob"), "{out}");
+            assert_eq!(out.matches("pinned by blob").count(), 2, "{out}");
+            assert!(
+                out.contains(&format!(
+                    "# {quiet} pins 0 modules by shape (0 references) and 0 files by blob"
+                )),
+                "{out}"
+            );
+        }
+    }
 }
 
 #[test]

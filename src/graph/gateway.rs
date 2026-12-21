@@ -19,7 +19,9 @@ struct Entry {
     service: String,
     /// Where else than in its path an `HTTPRoute` entry may differ from another entry of its
     /// gateway; empty for a route table entry.
-    scope: Scope,
+    scope: String,
+    /// Backend attributes change exposure detail but never select incoming requests.
+    target: String,
     /// It receives only requests with some method, header or query parameter, or only those of
     /// one listener of its gateway.
     narrowed: bool,
@@ -30,18 +32,15 @@ struct Entry {
     at: Cite,
 }
 
-/// An `HTTPRoute`'s hostnames, sorted, the namespace its parent reference names and its own.
-#[derive(Clone, Default, PartialEq)]
-struct Scope {
-    hosts: Vec<String>,
-    parent_namespace: Option<String>,
-    namespace: Option<String>,
-}
-
 impl Entry {
     fn detail(&self) -> String {
         let path = format!("/{}", self.segs.join("/"));
-        format!("{} {path}", if self.exact { "exact" } else { "prefix" })
+        format!(
+            "{} {path}{}{}",
+            if self.exact { "exact" } else { "prefix" },
+            self.scope,
+            self.target
+        )
     }
 }
 
@@ -107,13 +106,7 @@ fn tables(g: &mut Graph, files: &BTreeMap<&str, &SourceFile>, conv: &Conventions
                 Ok(d) => d,
                 Err(e) => {
                     read += 1;
-                    // The line is cited, not part of the detail, so that the finding keeps its
-                    // id when lines above it move.
-                    let e = e.to_string();
-                    let (detail, line) = e
-                        .rsplit_once(" at line ")
-                        .and_then(|(d, n)| Some((d.to_string(), n.parse().ok()?)))
-                        .unwrap_or((e, 1));
+                    let (detail, line) = json::error_line(&e);
                     let at = Cite {
                         file: path.to_string(),
                         start: line,
@@ -209,7 +202,8 @@ fn entry(t: &Gateway, file: &str, e: &J) -> Result<Entry, (String, String)> {
         segs: segments(path.str().unwrap_or_default()),
         exact,
         service: named(service, &t.service_pattern, "service")?,
-        scope: Scope::default(),
+        scope: String::new(),
+        target: String::new(),
         narrowed: false,
         rule: TABLE,
         cite: cite(file, e),
@@ -237,6 +231,31 @@ fn is_yaml(path: &str) -> bool {
     path.ends_with(".yaml") || path.ends_with(".yml")
 }
 
+/// Preserve changes to matches even when the exposed route stays the same.
+/// Header and query values can be sensitive, so compare them by digest.
+fn restrictions(m: &J) -> String {
+    let mut out = String::new();
+    if let Some(method) = m.get("method") {
+        out.push_str(&format!(" method {:?}", method.str().unwrap_or_default()));
+    }
+    for key in ["headers", "queryParams"] {
+        let Some(list) = m.get(key) else { continue };
+        let mut matches: Vec<_> = list
+            .items()
+            .iter()
+            .map(|item| {
+                let name = item.get("name").and_then(J::str).unwrap_or_default();
+                let kind = item.get("type").and_then(J::str).unwrap_or("Exact");
+                let value = item.get("value").and_then(J::str);
+                (name, kind, crate::util::fields_digest(value.into_iter()))
+            })
+            .collect();
+        matches.sort_unstable();
+        out.push_str(&format!(" {key} {matches:?}"));
+    }
+    out
+}
+
 /// Rule `gateway.httproute`: each rule of an `HTTPRoute` document sends the requests of every
 /// gateway its `parentRefs` name that its path matches select to its `backendRefs`. A match
 /// without a path is `PathPrefix /`, as is a rule without matches; a `RegularExpression` match
@@ -250,6 +269,9 @@ fn httproutes(g: &mut Graph, files: &BTreeMap<&str, &SourceFile>) -> Vec<Entry> 
             continue;
         }
         let Ok(docs) = json::parse_yaml(&f.text) else {
+            g.coverage
+                .skipped
+                .insert(path.to_string(), "invalid HTTPRoute YAML".into());
             continue;
         };
         for doc in docs
@@ -259,19 +281,18 @@ fn httproutes(g: &mut Graph, files: &BTreeMap<&str, &SourceFile>) -> Vec<Entry> 
             let Some(spec) = doc.get("spec") else {
                 continue;
             };
-            let mut hosts: Vec<String> = spec
+            let mut hosts: Vec<&str> = spec
                 .get("hostnames")
                 .map(J::items)
                 .unwrap_or_default()
                 .iter()
-                .filter_map(|h| h.str().map(str::to_string))
+                .filter_map(J::str)
                 .collect();
-            hosts.sort();
-            let namespace = get_path(doc, "metadata.namespace")
-                .and_then(J::str)
-                .map(str::to_string);
+            hosts.sort_unstable();
+            hosts.dedup();
+            let namespace = get_path(doc, "metadata.namespace").and_then(J::str);
             // Each parent's name, its scope and whether it names one listener.
-            let parents: Vec<(&J, Scope, bool)> = spec
+            let parents: Vec<(&J, String, bool)> = spec
                 .get("parentRefs")
                 .map(J::items)
                 .unwrap_or_default()
@@ -283,27 +304,44 @@ fn httproutes(g: &mut Graph, files: &BTreeMap<&str, &SourceFile>) -> Vec<Entry> 
                 })
                 .filter_map(|p| {
                     let name = p.get("name").filter(|n| n.str().is_some())?;
-                    let scope = Scope {
-                        hosts: hosts.clone(),
-                        parent_namespace: p.get("namespace").and_then(J::str).map(str::to_string),
-                        namespace: namespace.clone(),
-                    };
+                    let mut scope = String::new();
+                    if !hosts.is_empty() {
+                        scope.push_str(&format!(" hosts {hosts:?}"));
+                    }
+                    for (key, value) in [
+                        ("namespace", namespace),
+                        ("parentNamespace", p.get("namespace").and_then(J::str)),
+                        ("sectionName", p.get("sectionName").and_then(J::str)),
+                        ("port", p.get("port").and_then(J::str)),
+                    ] {
+                        if let Some(value) = value {
+                            scope.push_str(&format!(" {key} {value:?}"));
+                        }
+                    }
                     let listener = p.get("sectionName").is_some() || p.get("port").is_some();
                     Some((name, scope, listener))
                 })
                 .collect();
             for rule in spec.get("rules").map(J::items).unwrap_or_default() {
-                let backends: Vec<&str> = rule
+                let backends: Vec<_> = rule
                     .get("backendRefs")
                     .map(J::items)
                     .unwrap_or_default()
                     .iter()
-                    .filter_map(|b| b.get("name").and_then(J::str))
+                    .filter_map(|b| {
+                        let name = b.get("name")?.str()?;
+                        let mut target = String::new();
+                        for key in ["namespace", "port", "kind", "group", "weight"] {
+                            if let Some(value) = b.get(key).and_then(J::str) {
+                                target.push_str(&format!(" backend.{key} {value:?}"));
+                            }
+                        }
+                        Some((name, target))
+                    })
                     .collect();
                 let matches = rule.get("matches").map(J::items).unwrap_or_default();
-                // Each match's exactness, segments and whether it also matches on something
-                // other than the path.
-                let mut paths: Vec<(bool, Vec<String>, bool)> = Vec::new();
+                // Each match's exactness, segments and other restrictions.
+                let mut paths = Vec::new();
                 for m in matches {
                     let p = m.get("path");
                     let kind = p
@@ -324,12 +362,9 @@ fn httproutes(g: &mut Graph, files: &BTreeMap<&str, &SourceFile>) -> Vec<Entry> 
                         );
                         continue;
                     };
-                    let narrowed = ["method", "headers", "queryParams"]
-                        .iter()
-                        .any(|k| m.get(k).is_some());
                     match kind {
-                        "PathPrefix" => paths.push((false, segments(value), narrowed)),
-                        "Exact" => paths.push((true, segments(value), narrowed)),
+                        "PathPrefix" => paths.push((false, segments(value), restrictions(m))),
+                        "Exact" => paths.push((true, segments(value), restrictions(m))),
                         other => {
                             g.unresolved(
                                 HTTPROUTE,
@@ -341,18 +376,19 @@ fn httproutes(g: &mut Graph, files: &BTreeMap<&str, &SourceFile>) -> Vec<Entry> 
                     }
                 }
                 if matches.is_empty() {
-                    paths.push((false, Vec::new(), false));
+                    paths.push((false, Vec::new(), String::new()));
                 }
                 for (parent, scope, listener) in &parents {
-                    for (exact, segs, narrowed) in &paths {
-                        for b in &backends {
+                    for (exact, segs, restrictions) in &paths {
+                        for (b, target) in &backends {
                             out.push(Entry {
                                 gateway: parent.str().unwrap_or_default().to_string(),
                                 segs: segs.clone(),
                                 exact: *exact,
                                 service: b.to_string(),
-                                scope: scope.clone(),
-                                narrowed: *narrowed || *listener,
+                                scope: format!("{scope}{restrictions}"),
+                                target: target.clone(),
+                                narrowed: !restrictions.is_empty() || *listener,
                                 rule: HTTPROUTE,
                                 cite: cite(path, rule),
                                 at: cite(path, parent),

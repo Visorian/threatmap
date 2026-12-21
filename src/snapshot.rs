@@ -736,6 +736,11 @@ fn line(v: Value) -> Result<usize> {
 }
 
 async fn write_graph(conn: &turso::Connection, g: &Graph) -> Result<()> {
+    conn.execute(
+        "INSERT INTO meta (key, value) VALUES ('graph_coverage', ?1)",
+        [serde_json::to_string(&g.coverage)?],
+    )
+    .await?;
     let mut insert = conn
         .prepare(
             "INSERT INTO graph_nodes (id, kind, key, service, method, path, name, blob, file, \
@@ -909,7 +914,17 @@ impl Snapshot {
                         .transpose()?,
                 });
             }
-            Ok(Graph::from_rows(nodes, edges, unresolved))
+            drop(rows);
+            let mut rows = self
+                .conn
+                .query("SELECT value FROM meta WHERE key = 'graph_coverage'", ())
+                .await?;
+            let row = rows
+                .next()
+                .await?
+                .context("snapshot lacks graph coverage")?;
+            let coverage = serde_json::from_str(&text(row.get_value(0)?)?)?;
+            Ok(Graph::from_rows(nodes, edges, unresolved, coverage))
         })
     }
 }

@@ -23,13 +23,13 @@ Each gateway becomes a `gateway:<name>` node with an `exposes` edge to every rou
 - Gateways come from `spec.parentRefs[].name` (parents whose `kind` is not `Gateway` are skipped).
 - Paths come from `spec.rules[].matches[].path` (`type` defaults to `PathPrefix`; a match without `path` or a rule without `matches` defaults to `PathPrefix /`).
 - Backend services come from `spec.rules[].backendRefs[].name` and must equal graph service IDs.
-- A longer `HTTPRoute` entry shadows a shorter entry only when both share hostnames and namespaces and neither restricts method, headers, query parameters, or listener (`sectionName`, `port`). Otherwise requests can bypass the longer entry and reach the shorter one, so the shorter entry still exposes its routes. As a result, a `forbid` rule can over-report exposure but never under-report it.
-- Header, query, and method matches affect shadowing only. `URLRewrite` and other filters are not modeled.
+- A longer `HTTPRoute` entry shadows a shorter entry only when both share hostnames and namespaces and neither restricts method, headers, query parameters, or listener (`sectionName`, `port`). Otherwise requests can bypass the longer entry and reach the shorter one, so the shorter entry still exposes its routes.
+- Exposure edges record hostnames, namespaces, listeners, method, header and query restrictions. The graph stores digests of header and query values. Changing a restriction replaces the exposure in the diff even when the gateway and route stay the same. Matching remains conservative. Filters such as `URLRewrite` are outside the model.
 
 ### Errors and size limits
 
 - Threatmap records an unresolved site with file and line when a `[[gateways]]` entry fails its pattern match, lacks required strings, or has an invalid `match` value. It also records one for unparseable route tables (including YAML alias expansion beyond 100,000 nodes) or for `[[gateways]]` files with no entry at `routes`.
-- For `HTTPRoute`, `RegularExpression` path matches and non-string path values become unresolved sites. Unparseable YAML files, such as Helm templates, are skipped silently because presets run by default.
+- For `HTTPRoute`, `RegularExpression` path matches and non-string path values become unresolved sites. A candidate YAML file that cannot be parsed, such as an unrendered template, appears in `coverage.skipped`.
 - JSON and YAML gateway tables bypass the corpus size limit up to 16 MiB, just like OpenAPI documents. For the `gateway-api` preset alone, Threatmap reads only YAML files containing a `kind: HTTPRoute` line.
 
 ## Guards
@@ -40,7 +40,7 @@ A guard is a check a route executes before its handler, such as a sidecar token 
 
 - **`middleware`.** Any file matching the globs covers every route in the service package containing that file, cited at the whole file. Files outside a service package cover nothing. Threatmap does not inspect conditional path skips inside middleware (`if (path.startsWith('/health')) return`). If a middleware file is deleted so the glob matches nothing, no routes are covered and `guarded` rules report them.
 - **`call`.** Covers a route when its route module calls the function anywhere in the file, or when the route re-exports a handler (`export { default } from '../profile.get'`) from a module that calls it. Threatmap cites the edge at the call site. Calls inside other imported modules do not count.
-- **`option`.** Covers a route when its route module (or re-exported handler module) calls `function` with an object argument containing `key` with a value other than `undefined`, evaluated through literals, constants, and spreads of known objects. `key: undefined`, possibly-undefined values (`scoped ? 'member' : undefined` or a constant holding `undefined`), and keys added only by conditional spreads do not count. Unreadable values such as function call results count as present.
+- **`option`.** Covers a route when its route module (or re-exported handler module) calls `function` with an object argument containing `key` with a value other than `undefined` or a `void` expression, evaluated through literals, constants, and spreads of known objects. `key: undefined`, possibly-undefined values (`scoped ? 'member' : undefined` or a constant holding `undefined`), and keys added only by conditional spreads do not count. Unreadable values such as function call results count as present.
 
 ### Name matching without `from`
 
@@ -66,7 +66,7 @@ If `from` names a module Threatmap does not read or exports no value of that nam
 
 Each `guards` edge stores `<blob id> <path>` lines (sorted by path) for every module implementing the guard on that route:
 
-- For `middleware`, each matching middleware file or the module declaring its re-exported default (`export { default } from '../../shared/sidecar'`, `export { sidecar as default }` from a repository package, or `export default sidecar` of an imported `sidecar`).
+- For `middleware`, each matching middleware file (tracked by Git blob ID even above the size limit) or the module declaring its re-exported default (`export { default } from '../../shared/sidecar'`, `export { sidecar as default }` from a repository package, or `export default sidecar` of an imported `sidecar`).
 - For `call` and `option` with `from`, the module declaring the guard function past re-exports.
 - Guards without `from` record no implementation blobs. Multiple entries sharing a guard name add their modules to the same edge.
 

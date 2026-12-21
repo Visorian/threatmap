@@ -21,6 +21,8 @@ pub enum Kind {
 #[derive(Clone, Debug)]
 pub struct J {
     pub kind: Kind,
+    /// YAML block mappings may start below their key. For other values this equals `start`.
+    pub key_line: usize,
     pub start: usize,
     pub end: usize,
 }
@@ -194,6 +196,7 @@ impl P<'_> {
         };
         Ok(J {
             kind,
+            key_line: start,
             start,
             end: self.line,
         })
@@ -224,6 +227,15 @@ pub fn documents(path: &str, text: &str) -> Result<Vec<J>> {
     }
 }
 
+/// Keep the parser's line in the citation, outside the stable finding identity.
+pub fn error_line(error: &anyhow::Error) -> (String, usize) {
+    let message = error.to_string();
+    message
+        .rsplit_once(" at line ")
+        .and_then(|(d, n)| Some((d.to_string(), n.parse().ok()?)))
+        .unwrap_or((message, 1))
+}
+
 /// Nodes the aliases of a YAML stream may add to its tree, so that nested aliases cannot expand a
 /// small file into an exponentially large tree.
 const ALIAS_NODES: usize = 100_000;
@@ -234,7 +246,7 @@ struct Open {
     map: bool,
     entries: Vec<(String, J)>,
     items: Vec<J>,
-    key: Option<String>,
+    key: Option<(String, usize)>,
     /// The waiting key is the merge key `<<`.
     merge: bool,
     /// The mappings merge keys name, in order, and the last line of a merge key's value.
@@ -286,7 +298,7 @@ fn indent(line: &str) -> usize {
 }
 
 impl Builder<'_> {
-    fn done(&mut self, j: J, anchor: usize, merge_key: bool) {
+    fn done(&mut self, mut j: J, anchor: usize, merge_key: bool) {
         if anchor != 0 {
             let n = nodes(&j);
             self.anchors.insert(anchor, (j.clone(), n));
@@ -317,10 +329,11 @@ impl Builder<'_> {
                     ));
                 }
             }
-        } else if let Some(k) = top.key.take() {
+        } else if let Some((k, line)) = top.key.take() {
+            j.key_line = line;
             top.entries.push((k, j));
         } else {
-            top.key = Some(j.str().unwrap_or_default().to_string());
+            top.key = Some((j.str().unwrap_or_default().to_string(), j.start));
             top.merge = merge_key;
         }
     }
@@ -510,6 +523,7 @@ impl MarkedEventReceiver for Builder<'_> {
                 };
                 let j = J {
                     kind,
+                    key_line: o.start,
                     start: o.start,
                     end,
                 };
@@ -520,7 +534,16 @@ impl MarkedEventReceiver for Builder<'_> {
                 let merge = style == TScalarStyle::Plain && v == "<<";
                 let null = style == TScalarStyle::Plain && matches!(v.as_str(), "" | "~" | "null");
                 let kind = if null { Kind::Other } else { Kind::Str(v) };
-                self.done(J { kind, start, end }, anchor, merge);
+                self.done(
+                    J {
+                        kind,
+                        key_line: start,
+                        start,
+                        end,
+                    },
+                    anchor,
+                    merge,
+                );
             }
             Event::Alias(id) => {
                 let line = m.line();
@@ -537,10 +560,12 @@ impl MarkedEventReceiver for Builder<'_> {
                     }
                     None => J {
                         kind: Kind::Other,
+                        key_line: line,
                         start: line,
                         end: line,
                     },
                 };
+                j.key_line = line;
                 j.start = line;
                 j.end = line;
                 self.done(j, 0, false);

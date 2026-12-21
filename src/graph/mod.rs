@@ -26,7 +26,7 @@ use tree_sitter::{Language, Parser, Tree};
 
 /// Rules and what they extract; recorded in the snapshot with the graph, beside the conventions
 /// they were given.
-pub const DESCRIPTION: &str = "interface graph v11 (calls matched as h3/radix3 route; repository conventions \
+pub const DESCRIPTION: &str = "interface graph v12 (input coverage, requested route identity, gateway matches, resolved scopes, Go package paths; calls matched as h3/radix3 route; repository conventions \
 from .threatmap.toml; unresolved sites with their enclosing function and candidate routes, an \
 invocation whose app id is not a literal with those its path reaches in any service): route.nitro, route.reexport, invoke.client, invoke.dapr-header, invoke.dapr-url, \
 invoke.wrapper (up to three hops), http.client, operation.define, operation.route, acl.callers, keys.trust, \
@@ -66,22 +66,25 @@ pub struct SourceFile {
     pub path: String,
     pub blob: String,
     pub text: String,
-    /// False for a contract file above the size limits, whose text is not read: only its
-    /// blob id pairs it.
+    invalid_utf8: bool,
+    /// False for contracts and middleware tracked by Git object ID alone.
     pub read: bool,
-    /// Its syntax tree once [`parse`] parsed it. A tree depends on the text and the extension,
-    /// which picks the one grammar that parses the file, so a file the same at several
-    /// revisions is parsed once. Only the Go rules parse files so; TypeScript modules keep
-    /// their trees apart (see [`ts::Module`]).
+    /// A syntax tree depends on the file's contents and extension alone. Keep Go
+    /// trees and the TypeScript trees reused by graph rules with unchanged files.
     tree: OnceLock<Tree>,
 }
 
 impl SourceFile {
-    pub fn new(path: String, blob: String, text: String, read: bool) -> Self {
+    pub fn new(path: String, blob: String, bytes: Vec<u8>, read: bool) -> Self {
+        let (text, invalid_utf8) = match String::from_utf8(bytes) {
+            Ok(text) => (text, false),
+            Err(e) => (String::from_utf8_lossy(e.as_bytes()).into_owned(), true),
+        };
         Self {
             path,
             blob,
             text,
+            invalid_utf8,
             read,
             tree: OnceLock::new(),
         }
@@ -184,8 +187,18 @@ pub struct Candidates {
     pub request: Option<String>,
 }
 
+/// Graph input selection at a revision. Reading a file does not imply every construct is modeled.
+#[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
+pub struct Coverage {
+    pub tracked: usize,
+    pub selected: usize,
+    pub read: usize,
+    pub skipped: BTreeMap<String, String>,
+}
+
 #[derive(Clone, Default)]
 pub struct Graph {
+    pub coverage: Coverage,
     pub nodes: Vec<Node>,
     pub edges: Vec<Edge>,
     pub unresolved: Vec<Unresolved>,
@@ -256,13 +269,19 @@ impl Graph {
     }
 
     /// Rebuilds the key index after loading rows.
-    pub fn from_rows(nodes: Vec<Node>, edges: Vec<Edge>, unresolved: Vec<Unresolved>) -> Self {
+    pub fn from_rows(
+        nodes: Vec<Node>,
+        edges: Vec<Edge>,
+        unresolved: Vec<Unresolved>,
+        coverage: Coverage,
+    ) -> Self {
         let index = nodes
             .iter()
             .enumerate()
             .map(|(i, n)| (n.key.clone(), i))
             .collect();
         Self {
+            coverage,
             nodes,
             edges,
             unresolved,
@@ -782,14 +801,13 @@ pub struct Reference {
     pub why: Option<&'static str>,
 }
 
-/// Given names, stems and which paths are parsed, the tracked files of [`SCRIPT_EXTS`] that are
-/// not and hold one of the names as a whole word or quote a module specifier of one of the stems
-/// (see [`quotes_stem`]), by path, with their blob ids (see [`ts::Ctx::references`]).
-pub type Grep<'a> = &'a mut dyn FnMut(
-    &BTreeSet<String>,
-    &BTreeSet<String>,
-    &dyn Fn(&str) -> bool,
-) -> anyhow::Result<Vec<(String, String)>>;
+/// Files mentioning each requested name or stem, as (path, blob id).
+pub type Mentions = BTreeMap<String, Vec<(String, String)>>;
+
+/// Fill both maps from the unparsed script files, matching exported names as words and
+/// module stems in quoted specifiers (see [`ts::Ctx::references`]).
+pub type Grep<'a> =
+    &'a mut dyn FnMut(&mut Mentions, &mut Mentions, &dyn Fn(&str) -> bool) -> anyhow::Result<()>;
 
 /// The records of the `callers:` evidence of each `(module path, function)`, or why the pair
 /// names no function.
@@ -838,7 +856,7 @@ pub fn references(
     let files: Vec<&SourceFile> = files.iter().copied().filter(|f| f.read).collect();
     let by_path: BTreeMap<&str, &SourceFile> =
         files.iter().map(|&f| (f.path.as_str(), f)).collect();
-    let packages = config::packages(paths, &by_path, conv);
+    let packages = config::packages(paths, &by_path, conv, &mut Coverage::default());
     let mut all = ts::modules(&files);
     all.extend(ts::evidence_modules(beyond.files));
     all.sort_by(|a, b| a.path.cmp(&b.path));
@@ -855,20 +873,30 @@ pub fn references(
 
 /// Extracts the graph from the tracked `paths` of a revision (all regular blobs, for existence
 /// checks) and the `files` the rules read, with a repository's conventions. `threads` bounds
-/// parallel parsing; Go files parsed before keep their trees. Everything that depends on more than one file is built here, for this set
-/// of files.
+/// parallel parsing. Reuse syntax trees across revisions and rebuild all cross-file facts.
 pub fn extract(
     paths: &[String],
     files: &[&SourceFile],
     threads: usize,
     conv: &Conventions,
+    coverage: Coverage,
 ) -> Graph {
-    let mut g = Graph::default();
+    let mut g = Graph {
+        coverage,
+        ..Default::default()
+    };
     let (files, unread): (Vec<&SourceFile>, Vec<&SourceFile>) =
         files.iter().copied().partition(|f| f.read);
     let by_path: BTreeMap<&str, &SourceFile> =
         files.iter().map(|&f| (f.path.as_str(), f)).collect();
-    let packages = config::packages(paths, &by_path, conv);
+    for f in &files {
+        if f.invalid_utf8 {
+            g.coverage
+                .skipped
+                .insert(f.path.clone(), "invalid UTF-8".into());
+        }
+    }
+    let packages = config::packages(paths, &by_path, conv, &mut g.coverage);
     let mods = ts::modules(&files);
     let mut cx = ts::Ctx::new(&packages, &mods, conv, threads, None);
     cx.read_imports(&mut g, paths, threads);
@@ -894,6 +922,9 @@ pub fn extract(
         config::contracts(&mut g, files.iter().chain(&unread).copied(), conv);
     }
     gateway::extract(&mut g, &by_path, conv);
+    // Unread middleware still has a Git object ID for implementation tracking.
+    let mut by_path = by_path;
+    by_path.extend(unread.iter().map(|&f| (f.path.as_str(), f)));
     guard::extract(&mut g, paths, &by_path, &packages, &cx, conv);
     cx.egress(&mut g, &helpers);
     cx.import_links(&mut g);

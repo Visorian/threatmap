@@ -160,9 +160,9 @@ pub struct Module<'a> {
     pub src: &'a str,
     /// Whether the TSX grammar parses it, else the TypeScript grammar.
     tsx: bool,
-    /// Its syntax tree, parsed when a rule first reads it after [`Ctx::new`] indexed the
-    /// modules, and kept while the graph is built: the values the rules read borrow its nodes.
-    tree: OnceLock<Tree>,
+    /// Borrow the file's tree across revisions. Bindings and calls are reindexed
+    /// each time since packages, imports and conventions can change independently.
+    tree: &'a OnceLock<Tree>,
 }
 
 impl<'a> Module<'a> {
@@ -172,7 +172,7 @@ impl<'a> Module<'a> {
             blob: &f.blob,
             src: &f.text,
             tsx,
-            tree: OnceLock::new(),
+            tree: &f.tree,
         }
     }
 
@@ -264,6 +264,8 @@ struct Thunk<'m> {
 enum Val<'m> {
     Str(Vec<Part>),
     Obj(Rc<Obj<'m>>),
+    /// Only operation scopes read the elements of an array.
+    Array(Thunk<'m>),
     Func(At<'m>, Rc<Env<'m>>),
     Undefined,
     Param(ParamRef),
@@ -420,6 +422,7 @@ pub struct Ctx<'m> {
     by_path: HashMap<&'m str, usize>,
     packages: &'m Packages,
     conv: &'m Conventions,
+    syntax_errors: Vec<usize>,
     /// Identifiers some assignment in each module targets.
     assigned: Vec<HashSet<&'m str>>,
     /// What each scope read so far declares, by module and scope node (see `scope_decls`).
@@ -438,8 +441,6 @@ pub struct Ctx<'m> {
     routes: BTreeMap<String, Vec<usize>>,
     /// Each service's router over its route nodes.
     routers: BTreeMap<String, Router<usize>>,
-    /// The route a re-exporting route file takes its handler from.
-    reexport: HashMap<usize, usize>,
     /// The calls of each function by name read so far (see `callers_of`).
     callers: RefCell<HashMap<ParamRef, Rc<Vec<At<'m>>>>>,
     /// Invocation sites, read once (see `sites`).
@@ -567,6 +568,7 @@ fn index_module<'m>(
 /// What one parse of a module gives: its index entries, its exports and its imports before
 /// they are resolved.
 struct Read<'m> {
+    syntax_error: bool,
     ix: Indexed<'m>,
     exports: Exports,
     imports: Vec<Pending>,
@@ -578,7 +580,7 @@ struct Read<'m> {
 /// `route_nodes` reads each file below a route directory of a service and `find_sites` each
 /// module that may invoke a service, as `http_clients` reads each that builds a URL.
 fn read_again(packages: &Packages, conv: &Conventions, module: &Module) -> bool {
-    let route = packages.list.iter().any(|p| {
+    let route = packages.of(&module.path).is_some_and(|p| {
         p.service.is_some()
             && p.route_roots.iter().any(|(root, _)| {
                 module
@@ -635,6 +637,7 @@ impl<'m> Ctx<'m> {
                 .collect(),
             packages,
             conv,
+            syntax_errors: Vec::new(),
             assigned: Vec::new(),
             decls: RefCell::new(HashMap::new()),
             auto: HashMap::new(),
@@ -643,7 +646,6 @@ impl<'m> Ctx<'m> {
             route_of: HashMap::new(),
             routes: BTreeMap::new(),
             routers: BTreeMap::new(),
-            reexport: HashMap::new(),
             callers: RefCell::new(HashMap::new()),
             sites: OnceCell::new(),
             builds_url: Vec::new(),
@@ -689,7 +691,7 @@ impl<'m> Ctx<'m> {
             |&m| mods[m].src.len(),
             Parsers::default,
             |parsers, _, &m| {
-                let tree = parsers.parse(&mods[m]);
+                let tree = mods[m].tree.get_or_init(|| parsers.parse(&mods[m]));
                 index_module(packages, m, &mods[m], tree.root_node(), false).auto
             },
         );
@@ -723,17 +725,23 @@ impl<'m> Ctx<'m> {
             |m| m.src.len(),
             Parsers::default,
             |parsers, m, module| {
-                let tree = parsers.parse(module);
+                let fresh = module.tree.get().is_none().then(|| parsers.parse(module));
+                let tree = fresh.as_ref().unwrap_or_else(|| module.tree());
                 let root = tree.root_node();
+                let syntax_error = root.has_error();
                 let ix = index_module(packages, m, module, root, evidence.is_none());
                 let exports = scope.exports_of(m, root, &ix.assigned);
                 let imports = scope.pending_imports(m, root);
                 let head = evidence.map(|(_, tsconfigs)| scope.head(m, root, tsconfigs));
                 let builds_url = evidence.is_none() && builds_url(module.src, root);
-                if evidence.is_none() && (builds_url || read_again(packages, conv, module)) {
+                if let Some(tree) = fresh
+                    && evidence.is_none()
+                    && (builds_url || read_again(packages, conv, module))
+                {
                     module.tree.get_or_init(|| tree);
                 }
                 Read {
+                    syntax_error,
                     ix,
                     exports,
                     imports,
@@ -742,7 +750,10 @@ impl<'m> Ctx<'m> {
                 }
             },
         );
-        for r in read {
+        for (m, r) in read.into_iter().enumerate() {
+            if r.syntax_error {
+                self.syntax_errors.push(m);
+            }
             self.exports.push(r.exports);
             self.pending.push(r.imports);
             if let Some(head) = r.head {
@@ -897,6 +908,9 @@ impl<'m> Ctx<'m> {
             }
             "call_expression" => self.call(at, env, d),
             "undefined" => Val::Undefined,
+            "unary_expression" if sub(F::Operator).is_some_and(|op| self.txt(op) == "void") => {
+                Val::Undefined
+            }
             "await_expression"
             | "parenthesized_expression"
             | "as_expression"
@@ -905,6 +919,10 @@ impl<'m> Ctx<'m> {
                 Some(e) => self.eval(At { m: at.m, n: e }, env, d),
                 None => Val::Unknown,
             },
+            "array" => Val::Array(Thunk {
+                at,
+                env: env.clone(),
+            }),
             "object" => {
                 let mut props = Vec::new();
                 let mut open = false;
@@ -1399,6 +1417,12 @@ impl<'m> Ctx<'m> {
     /// the repository that is not tracked is recorded as an unresolved `module.import` site; one
     /// of a package outside the repository is not.
     pub fn read_imports(&mut self, g: &mut Graph, paths: &[String], threads: usize) {
+        for &m in &self.syntax_errors {
+            g.coverage
+                .skipped
+                .entry(self.mods[m].path.clone())
+                .or_insert_with(|| "script syntax error".into());
+        }
         let tracked: BTreeSet<&str> = paths.iter().map(String::as_str).collect();
         let scope = ImportScope {
             mods: self.mods,
@@ -1610,7 +1634,7 @@ impl<'m> Ctx<'m> {
                 .iter()
                 .map(|(root, prefix)| {
                     let probe = format!("{root}/");
-                    let files = paths
+                    let files = super::config::below(paths, &probe)
                         .iter()
                         .filter(|p| !is_test(p))
                         .filter_map(|p| p.strip_prefix(&probe))
@@ -1691,10 +1715,9 @@ impl<'m> Ctx<'m> {
         self.routers = super::routers(g);
     }
 
-    /// Rule `route.reexport`: a route file that re-exports another route file's default
-    /// handler serves what that one serves.
-    pub fn reexports(&mut self, g: &mut Graph) {
-        let mut found = Vec::new();
+    /// Rule `route.reexport`: calls point to the requested route. A separate link lets
+    /// checks follow its handler while retaining the path the caller actually used.
+    pub fn reexports(&self, g: &mut Graph) {
         for (file, &src) in &self.route_of {
             let Some(&m) = self.by_path.get(file.as_str()) else {
                 continue;
@@ -1727,7 +1750,6 @@ impl<'m> Ctx<'m> {
                     .and_then(|t| self.route_of.get(&self.mods[t].path))
                 {
                     Some(&dst) => {
-                        found.push((src, dst));
                         g.edge("reexports", src, dst, "route.reexport", cite, String::new());
                     }
                     None => g.unresolved(
@@ -1739,7 +1761,6 @@ impl<'m> Ctx<'m> {
                 }
             }
         }
-        self.reexport.extend(found);
     }
 
     /// Routes a guard call covers, each with the call's citation: the first call of the guard
@@ -2127,6 +2148,30 @@ impl<'m> Ctx<'m> {
             .map(|(_, t)| t.clone())
     }
 
+    /// Compare the scopes themselves even when the operation points at a constant
+    /// or an imported array. Leave unreadable expressions for review.
+    fn operation_scopes(&self, t: &Thunk<'m>) -> Option<String> {
+        let quote = |v| match v {
+            Val::Str(parts) => Some(format!("'{}'", lit(&parts)?.escape_default())),
+            _ => None,
+        };
+        match self.force(t, 0) {
+            Val::Array(array) => {
+                let mut values = Vec::new();
+                let mut cursor = array.at.n.walk();
+                for n in array.at.n.named_children(&mut cursor) {
+                    if n.kind() != "comment" {
+                        let at = At { m: array.at.m, n };
+                        values.push(quote(self.eval(at, &array.env, 0))?);
+                    }
+                }
+                Some(format!("[{}]", values.join(", ")))
+            }
+            Val::Undefined => Some("undefined".into()),
+            value => quote(value),
+        }
+    }
+
     /// Rule `operation.define`: a call of a defining function the conventions name declares an
     /// operation with the name, method and path its object argument holds; rule
     /// `operation.route` links the route file of its service that serves that method and path.
@@ -2169,15 +2214,20 @@ impl<'m> Ctx<'m> {
         };
         let detail = match &def.scopes {
             Some(sp) => {
-                let scopes = self
-                    .prop_at(&obj, sp)
-                    .map(|t| {
+                let scopes = self.prop_at(&obj, sp).map_or_else(String::new, |t| {
+                    self.operation_scopes(&t).unwrap_or_else(|| {
+                        g.unresolved(
+                            "operation.define",
+                            self.cite(t.at),
+                            format!("cannot resolve the operation's scopes at {sp:?}"),
+                            name.clone(),
+                        );
                         self.txt(t.at)
                             .split_whitespace()
                             .collect::<Vec<_>>()
                             .join(" ")
                     })
-                    .unwrap_or_default();
+                });
                 format!("{path}; scopes {scopes}")
             }
             None => path.clone(),
@@ -2250,12 +2300,31 @@ impl<'m> Ctx<'m> {
     fn find_sites(&self) -> Vec<Site<'m>> {
         let mut out = Vec::new();
         let dapr = self.conv.enabled(Preset::Dapr);
+        let root = Rc::new(Env::default());
+        // A named import can supply the URL. Read the marker once per file,
+        // retaining the fast path for modules without any Dapr candidates.
+        let urls: Vec<_> = self
+            .mods
+            .iter()
+            .map(|m| dapr && m.src.contains(DAPR_INVOKE))
+            .collect();
         for (m, module) in self.mods.iter().enumerate() {
-            if !may_invoke(self.conv, module.src) {
+            let header = dapr && module.src.contains("dapr-app-id");
+            let url = urls[m]
+                || (dapr
+                    && self.imports[m]
+                        .iter()
+                        .any(|i| matches!(i.to, Target::Module(other) if urls[other])));
+            if !url
+                && !header
+                && !self
+                    .conv
+                    .clients
+                    .iter()
+                    .any(|c| module.src.contains(&c.function))
+            {
                 continue;
             }
-            let header = dapr && module.src.contains("dapr-app-id");
-            let url = dapr && module.src.contains(DAPR_INVOKE);
             let mut calls = Vec::new();
             all_of(module.tree().root_node(), &["call_expression"], &mut calls);
             for c in calls {
@@ -2282,7 +2351,7 @@ impl<'m> Ctx<'m> {
                 if url
                     && args
                         .first()
-                        .is_some_and(|a| self.txt(At { m, n: *a }).contains(DAPR_INVOKE))
+                        .is_some_and(|a| self.invocation_url(At { m, n: *a }, &root))
                 {
                     out.push(Site {
                         call: at,
@@ -2293,7 +2362,6 @@ impl<'m> Ctx<'m> {
                 if !header {
                     continue;
                 }
-                let root = Rc::new(Env::default());
                 for (i, a) in args.iter().enumerate().skip(1) {
                     if !self.txt(At { m, n: *a }).contains("headers") && a.kind() == "object" {
                         continue;
@@ -2316,6 +2384,27 @@ impl<'m> Ctx<'m> {
             }
         }
         out
+    }
+
+    /// Resolve a request's first argument before testing the Dapr path. A
+    /// callback containing a request is not itself a request URL.
+    fn invocation_url(&self, at: At<'m>, root: &Rc<Env<'m>>) -> bool {
+        fn has_marker(v: &Val) -> bool {
+            match v {
+                Val::Str(parts) => parts
+                    .iter()
+                    .any(|p| matches!(p, Part::Lit(l) if l.contains(DAPR_INVOKE))),
+                Val::Alt(values, _) => values.iter().any(has_marker),
+                _ => false,
+            }
+        }
+        if at.n.kind() == "string" {
+            return self.txt(at).contains(DAPR_INVOKE);
+        }
+        match self.eval(at, root, 0) {
+            Val::Func(..) | Val::Obj(_) | Val::Array(_) => false,
+            value => has_marker(&value) || self.txt(at).contains(DAPR_INVOKE),
+        }
     }
 
     /// Whether the text of an options argument names `dapr-app-id` inside `headers` literally,
@@ -2867,8 +2956,7 @@ impl<'m> Ctx<'m> {
             detail.push_str(&e.detail);
         }
         let src = self.source_node(g, e.at);
-        let (dst, detail) = self.serving(g, r, detail);
-        g.edge("calls", src, dst, e.rule, self.cite(e.at), detail);
+        g.edge("calls", src, r, e.rule, self.cite(e.at), detail);
     }
 
     /// Calls of the function `f` by name whose callee resolves to `f`.
@@ -2967,8 +3055,7 @@ impl<'m> Ctx<'m> {
             _ if !found.complete => "too many concrete paths to try".into(),
             [r] => {
                 let src = self.source_node(g, at);
-                let (dst, detail) = self.serving(g, *r, detail);
-                return g.edge("calls", src, dst, rule, cite, detail);
+                return g.edge("calls", src, *r, rule, cite, detail);
             }
             [] => format!(
                 "no route of {} serves {} {}",
@@ -2985,22 +3072,6 @@ impl<'m> Ctx<'m> {
             complete: found.complete,
             request: None,
         });
-    }
-
-    /// The route file whose handler serves route `r`: a re-exporting route file is followed to
-    /// the file it re-exports.
-    fn serving(&self, g: &Graph, mut r: usize, mut detail: String) -> (usize, String) {
-        for _ in 0..4 {
-            let Some(&t) = self.reexport.get(&r) else {
-                break;
-            };
-            detail.push_str(&format!(
-                " (path served by {}, which re-exports this handler)",
-                g.nodes[r].cite.file
-            ));
-            r = t;
-        }
-        (r, detail)
     }
 
     /// Rule `http.client`: a function that builds its request URL as a configured base, an
@@ -3305,8 +3376,14 @@ impl<'m> Ctx<'m> {
         match found.as_slice() {
             [r] if !catch_all(*r) => {
                 let src = self.source_node(g, caller);
-                let (dst, detail) = self.serving(g, *r, format!("{what} {detail}"));
-                g.edge("calls", src, dst, "http.client", cite, detail);
+                g.edge(
+                    "calls",
+                    src,
+                    *r,
+                    "http.client",
+                    cite,
+                    format!("{what} {detail}"),
+                );
             }
             // No route of this repository but perhaps a catch-all serves it: the request goes
             // to an endpoint elsewhere, which flows joins to other repositories by path.
