@@ -3,7 +3,7 @@ use crate::corpus::Chunk;
 use crate::queries::Query;
 use crate::util::{Args, Spec, read_f32, read_jsonl};
 use anyhow::{Result, bail};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Write as _;
 use std::path::Path;
 
@@ -37,7 +37,17 @@ pub fn dot(a: &[f32], b: &[f32]) -> f32 {
     acc.iter().sum::<f32>() + ra.iter().zip(rb).map(|(x, y)| x * y).sum::<f32>()
 }
 
-fn metrics(file_scores: &[f32], relevant: &[usize]) -> M {
+/// Missing files count as misses but have no score or rank.
+struct Labels {
+    indexed: Vec<usize>,
+    total: usize,
+}
+
+fn metrics(file_scores: &[f32], labels: &Labels) -> M {
+    let relevant = &labels.indexed;
+    if relevant.is_empty() {
+        return M::default();
+    }
     let mut order: Vec<usize> = (0..file_scores.len())
         .filter(|&i| file_scores[i] != f32::NEG_INFINITY)
         .collect();
@@ -53,8 +63,7 @@ fn metrics(file_scores: &[f32], relevant: &[usize]) -> M {
     let is_rel = |f: usize| relevant.contains(&f);
     let mut m = M::default();
     for (i, k) in KS.iter().enumerate() {
-        m.r[i] =
-            order.iter().take(*k).filter(|&&f| is_rel(f)).count() as f64 / relevant.len() as f64;
+        m.r[i] = order.iter().take(*k).filter(|&&f| is_rel(f)).count() as f64 / labels.total as f64;
     }
     let dcg: f64 = order
         .iter()
@@ -63,7 +72,7 @@ fn metrics(file_scores: &[f32], relevant: &[usize]) -> M {
         .filter(|(_, f)| is_rel(**f))
         .map(|(i, _)| 1.0 / (i as f64 + 2.0).log2())
         .sum();
-    let idcg: f64 = (0..relevant.len().min(10))
+    let idcg: f64 = (0..labels.total.min(10))
         .map(|i| 1.0 / (i as f64 + 2.0).log2())
         .sum();
     m.ndcg = dcg / idcg;
@@ -201,22 +210,27 @@ pub fn run(raw: &[String]) -> Result<()> {
         })
         .collect();
     let n_files = file_ids.len();
-    let rel: Vec<Vec<usize>> = queries
+    let rel: Vec<Labels> = queries
         .iter()
         .map(|q| {
-            q.relevant
+            let paths: HashSet<_> = q.relevant.iter().collect();
+            let indexed = paths
                 .iter()
                 .filter_map(|p| file_ids.get(p.as_str()).copied())
-                .collect()
+                .collect();
+            Labels {
+                indexed,
+                total: paths.len(),
+            }
         })
         .collect();
-    let keep: Vec<usize> = (0..queries.len()).filter(|&i| !rel[i].is_empty()).collect();
+    let keep: Vec<usize> = (0..queries.len()).filter(|&i| rel[i].total > 0).collect();
     if keep.is_empty() {
-        bail!("no query has a relevant file in the corpus");
+        bail!("no query has a relevant file label");
     }
     if keep.len() < queries.len() {
         eprintln!(
-            "skipping {} queries with no relevant file in corpus",
+            "skipping {} queries with no relevant file labels",
             queries.len() - keep.len()
         );
     }
@@ -353,6 +367,12 @@ pub fn run(raw: &[String]) -> Result<()> {
         md,
         "Corpus: {} chunks, {n_files} files. Bootstrap {reps} reps, 95% CI in brackets.\n",
         chunks.len()
+    )?;
+    let indexed: usize = rel.iter().map(|r| r.indexed.len()).sum();
+    let total: usize = rel.iter().map(|r| r.total).sum();
+    writeln!(
+        md,
+        "The corpus contains {indexed} of {total} file labels across queries. Missing labels count as misses.\n"
     )?;
     for set in &sets {
         let idx: Vec<usize> = keep

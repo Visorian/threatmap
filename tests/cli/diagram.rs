@@ -107,6 +107,48 @@ expires = "2099-12-01"
 }
 
 #[test]
+fn same_line_calls_only_show_their_own_findings_and_decisions() {
+    let tmp = TempDir::new("diagram-same-line");
+    let repo = tmp.path("shop");
+    shop(&repo);
+    write(
+        &repo,
+        "services/web/routes/home.get.ts",
+        "export default defineEventHandler(() => Promise.all([callService('orders', '/order'), callService('audit', '/ping')]))\n",
+    );
+    write(
+        &repo,
+        ".threatmap-checks.toml",
+        r#"[[rules]]
+id = "crossing"
+ref = "ORD-1"
+kind = "forbid"
+from = ["service:web"]
+to = ["service:orders"]
+"#,
+    );
+    commit_all(&repo, "two calls on one line");
+    let out = tmp.path("diagrams");
+    run(diagram(&repo, &out, &["--threat-model", MODEL]));
+    let notes = read_to_string(out.join("after.notes.md")).unwrap();
+    assert!(
+        notes.contains("@service-web->service-orders active rule `shop/crossing`"),
+        "{notes}"
+    );
+    assert!(
+        notes.contains("@service-web->service-audit GET /ping (unmapped)"),
+        "{notes}"
+    );
+    assert!(
+        !notes
+            .lines()
+            .any(|line| line.contains("@service-web->service-audit")
+                && (line.contains("ORD-1") || line.contains("crossing"))),
+        "{notes}"
+    );
+}
+
+#[test]
 fn comparison_follows_a_selected_flow_and_marks_policy_only_changes() {
     let tmp = TempDir::new("diagram-compare");
     let repo = tmp.path("shop");
@@ -308,8 +350,14 @@ fn refuses_to_overwrite_a_canvas_or_run_an_unknown_bundle() {
 fn shared_modules_are_attributed_to_the_selected_callers() {
     let tmp = TempDir::new("diagram-shared");
     let repo = tmp.path("shop");
-    super::imports::shared_shop(&repo, "", &[]);
-    // One service imports the shared module from a route, the other from middleware.
+    let checks = r#"[[rules]]
+id = "plaza-crossing"
+kind = "forbid"
+from = ["service:plaza"]
+to = ["path:GET /secret"]
+"#;
+    super::imports::shared_shop(&repo, checks, &["plaza"]);
+    // Only the route's service breaks the rule. Only the middleware's service lacks a grant.
     for (i, (selector, caller, unrelated)) in [
         ("service:plaza", "plaza", "ledger"),
         ("file:services/plaza/routes/home.get.ts", "plaza", "ledger"),
@@ -330,5 +378,16 @@ fn shared_modules_are_attributed_to_the_selected_callers() {
             "{view}"
         );
         assert!(!view.contains(unrelated), "{view}");
+        let notes = read_to_string(out.join("after.notes.md")).unwrap();
+        assert_eq!(
+            notes.contains("active rule `shop/plaza-crossing`"),
+            caller == "plaza",
+            "{notes}"
+        );
+        assert_eq!(
+            notes.contains("without an ACL allowance"),
+            caller == "ledger",
+            "{notes}"
+        );
     }
 }

@@ -85,8 +85,8 @@ const USAGE: &str = concat!(
   unproven when an unresolved site may cause it), an enforcement (required or advisory) and a
   state (active, accepted by an [[accept]] entry, or baselined). An entry with `evidence` holds
   its findings only while the digests it records match the revision's, which only --repo
-  sources have (`threatmap evidence --help`); else they stay active and say why. Entries can
-  name an `owner` and an optional `expires` date (\"YYYY-MM-DD\"). From that day in UTC, an expired
+  sources have (`threatmap evidence --help`). Otherwise they stay active even with a baseline.
+  Entries can name an `owner` and an optional `expires` date (\"YYYY-MM-DD\"). From that day in UTC, an expired
   entry leaves its findings active even with a baseline. --baseline
   takes an earlier `--check --json` report and lists the findings it holds apart from the new
   ones.
@@ -134,6 +134,10 @@ type Templates = (Router<String>, BTreeMap<String, Vec<usize>>);
 /// A node: repository index and node index within its graph.
 pub type R = (usize, usize);
 
+/// A call a finding applies to, with a specific importing service for shared code.
+/// A file and line alone cannot distinguish multiple calls on the same line.
+pub type CallSite = (R, R, Option<String>);
+
 /// A directed step of a flow. Edges of one graph cite their call site or declaration; a join
 /// cites both nodes it joins.
 pub struct Link {
@@ -148,6 +152,8 @@ pub struct Link {
 pub struct World {
     pub repos: Vec<Repo>,
     pub links: Vec<Link>,
+    /// Ownership changes affect the diff, but a runs-in edge is never traversable.
+    pub ownership: Vec<Link>,
     /// Operations of different repositories with the same name but another method or path.
     mismatches: Vec<(R, R)>,
     /// Requests whose path more than one route or operation of other repositories serves.
@@ -156,7 +162,7 @@ pub struct World {
     catch_all: Vec<(R, R)>,
     /// The services each module of no service runs in, by repository and path: those a module
     /// of whose package imports it.
-    shared: BTreeMap<(usize, String), BTreeSet<String>>,
+    shared: Vec<BTreeMap<String, BTreeSet<String>>>,
 }
 
 /// `name=workspace`, or a bare workspace named by its checkout's directory.
@@ -347,22 +353,22 @@ pub struct Selection {
 impl World {
     pub fn new(repos: Vec<Repo>) -> Self {
         let mut w = Self {
+            shared: vec![BTreeMap::new(); repos.len()],
             repos,
             links: Vec::new(),
+            ownership: Vec::new(),
             mismatches: Vec::new(),
             catch_all: Vec::new(),
             ambiguous: Vec::new(),
-            shared: BTreeMap::new(),
         };
         for (r, repo) in w.repos.iter().enumerate() {
             for e in &repo.g.edges {
                 // A shared module runs in the services that import it; that is no link either.
-                if e.kind == "runs-in" {
-                    if let Some(s) = &repo.g.nodes[e.dst].service {
-                        let file = repo.g.nodes[e.src].cite.file.clone();
-                        w.shared.entry((r, file)).or_default().insert(s.clone());
-                    }
-                    continue;
+                if e.kind == "runs-in"
+                    && let Some(s) = &repo.g.nodes[e.dst].service
+                {
+                    let file = repo.g.nodes[e.src].cite.file.clone();
+                    w.shared[r].entry(file).or_default().insert(s.clone());
                 }
                 // ACL allowances and caller keys say who may call, not who does; a guard is
                 // something a route runs, not a call.
@@ -375,7 +381,12 @@ impl World {
                 } else {
                     (e.src, e.dst)
                 };
-                w.links.push(Link {
+                let list = if e.kind == "runs-in" {
+                    &mut w.ownership
+                } else {
+                    &mut w.links
+                };
+                list.push(Link {
                     from: (r, from),
                     to: (r, to),
                     kind: e.kind.clone(),
@@ -404,7 +415,7 @@ impl World {
         if node.service.is_some() || !matches!(node.kind.as_str(), "module" | "operation") {
             return None;
         }
-        self.shared.get(&(n.0, node.cite.file.clone()))
+        self.shared[n.0].get(&node.cite.file)
     }
 
     /// The services a node's calls are made by: its own, else those that import it.
@@ -958,7 +969,10 @@ impl World {
         Value::Array(
             self.repos
                 .iter()
-                .map(|r| json!({"name": r.name, "revision": r.revision}))
+                .map(|r| json!({
+                    "name": r.name, "revision": r.revision, "coverage": r.g.coverage,
+                    "nodes": r.g.nodes.len(), "edges": r.g.edges.len(), "unresolved": r.g.unresolved.len(),
+                }))
                 .collect(),
         )
     }
@@ -1008,12 +1022,11 @@ impl World {
 
     /// The consistency report: sections of items, each with what it found and its citations,
     /// and the number of contract files whose copies agree.
-    pub fn check(&self) -> (Vec<Section>, usize) {
-        let mut no_allowance: BTreeMap<(usize, String, String), Vec<Cite>> = BTreeMap::new();
+    fn check(&self, route_tables: &[BTreeMap<String, Router<usize>>]) -> (Vec<Section>, usize) {
+        let mut no_allowance: BTreeMap<(usize, String, String), Item> = BTreeMap::new();
         let mut no_call = Vec::new();
         let mut trust = Vec::new();
-        let route_tables: Vec<_> = self.repos.iter().map(|r| routers(&r.g)).collect();
-        let routed = checks::routed_services(&route_tables);
+        let routed = checks::routed_services(route_tables);
         for (r, repo) in self.repos.iter().enumerate() {
             let g = &repo.g;
             let svc = |i: usize| g.nodes[i].service.clone();
@@ -1029,7 +1042,9 @@ impl World {
                 .filter(|e| e.kind == "trusts")
                 .filter_map(|e| Some(((svc(e.src)?, svc(e.dst)?), &e.cite)))
                 .collect();
-            if allows.is_empty() {
+            // acl.callers declares its callee before reading the caller array, even
+            // when the repository has no grants. Only skip an absent ACL.
+            if allows.is_empty() && !g.nodes.iter().any(|n| n.rule == "acl.callers") {
                 continue;
             }
             let mut called: BTreeSet<(String, String)> = BTreeSet::new();
@@ -1050,10 +1065,10 @@ impl World {
                 for a in callers {
                     called.insert((a.clone(), b.clone()));
                     if !allows.contains_key(&(a.clone(), b.clone())) {
-                        no_allowance
-                            .entry((r, a, b.clone()))
-                            .or_default()
-                            .push(e.cite.clone());
+                        let owner = g.nodes[e.src].service.is_none().then(|| a.clone());
+                        let item = no_allowance.entry((r, a, b.clone())).or_default();
+                        item.cites.push((r, e.cite.clone()));
+                        item.calls.push(((r, e.src), (r, e.dst), owner));
                     }
                 }
             }
@@ -1076,11 +1091,12 @@ impl World {
                             no_allowance
                                 .entry((r, a.clone(), b.clone()))
                                 .or_default()
-                                .push(u.cite.clone());
+                                .cites
+                                .push((r, u.cite.clone()));
                         }
                     }
                     (Some(a), None) => {
-                        let reaches = checks::site_candidates(self, &route_tables, r, i)
+                        let reaches = checks::site_candidates(self, route_tables, r, i)
                             .filter(|(_, complete)| *complete)
                             .map(|(routes, _)| {
                                 routes
@@ -1166,15 +1182,14 @@ impl World {
         }
         let no_allowance: Vec<Item> = no_allowance
             .into_iter()
-            .map(|((r, a, b), cites)| Item {
+            .map(|((r, a, b), item)| Item {
                 what: format!(
                     "{a} calls {b} without an ACL allowance ({} call site{})",
-                    cites.len(),
-                    if cites.len() == 1 { "" } else { "s" }
+                    item.cites.len(),
+                    if item.cites.len() == 1 { "" } else { "s" }
                 ),
-                cites: cites.into_iter().map(|c| (r, c)).collect(),
                 id: identity(&[&self.repos[r].name, &a, &b]),
-                ..Default::default()
+                ..item
             })
             .collect();
 
@@ -1425,7 +1440,18 @@ impl World {
     /// their count. With `strict`, a rule selector that names no node is an error; else it is a
     /// finding.
     pub fn report(&self, checks: &Checks, strict: bool) -> Result<Report> {
-        let (mut sections, paired) = self.check();
+        // Candidate narrowing is the only check needing routers. Build them
+        // once for both built-in and repository checks, only if a site needs them.
+        let route_tables: Vec<_> = if self
+            .repos
+            .iter()
+            .any(|repo| repo.g.unresolved.iter().any(|u| u.candidates.is_some()))
+        {
+            self.repos.iter().map(|r| routers(&r.g)).collect()
+        } else {
+            Vec::new()
+        };
+        let (mut sections, paired) = self.check(&route_tables);
         let ids: Vec<String> = sections
             .iter()
             .filter(|s| s.key == "unresolved")
@@ -1451,7 +1477,7 @@ impl World {
         sections.push(Section {
             key: "rules",
             title: "rule findings",
-            items: checks::evaluate(self, checks, &unresolved, strict)?,
+            items: checks::evaluate(self, checks, &unresolved, &route_tables, strict)?,
         });
         let unheld = checks.apply(self, sections.iter_mut().flat_map(|s| s.items.iter_mut()));
         Ok(Report {
@@ -1706,7 +1732,7 @@ impl Report {
     /// Marks the active findings a baseline holds.
     pub fn baseline(&mut self, ids: &BTreeSet<String>) {
         for i in self.sections.iter_mut().flat_map(|s| s.items.iter_mut()) {
-            if i.state == State::Active && !i.expired() && ids.contains(&i.id) {
+            if i.state == State::Active && i.lapsed.is_none() && ids.contains(&i.id) {
                 i.state = State::Baselined;
             }
         }
@@ -1740,6 +1766,8 @@ pub struct Section {
 #[derive(Default, Clone)]
 pub struct Item {
     pub what: String,
+    /// Exact graph calls for diagram attribution. Not part of finding identity.
+    pub calls: Vec<CallSite>,
     pub cites: Vec<(usize, Cite)>,
     /// Stable across line moves and unrelated edits: the section and a hash of the identities
     /// the finding is about (repositories, services, node keys, files, rules), never lines nor

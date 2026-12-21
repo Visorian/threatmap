@@ -324,6 +324,7 @@ pub struct Header {
     pub repo: String,
     pub revision: String,
     rules: String,
+    coverage: graph::Coverage,
     /// Lines of each kind the file holds, so a truncated file is refused.
     nodes: usize,
     edges: usize,
@@ -524,7 +525,8 @@ pub fn read(path: &Path) -> Result<(Header, Graph)> {
             header.unresolved
         );
     }
-    Ok((header, Graph::from_rows(nodes, edges, unresolved)))
+    let coverage = header.coverage.clone();
+    Ok((header, Graph::from_rows(nodes, edges, unresolved, coverage)))
 }
 
 /// The graph's node, edge and unresolved lines, as `threatmap graph` prints them.
@@ -608,6 +610,7 @@ fn write_to(
             "conventions_source": conventions.describe(),
             "rules": graph::DESCRIPTION,
             "format_id": format_id(),
+            "coverage": g.coverage,
             "nodes": g.nodes.len(),
             "edges": g.edges.len(),
             "unresolved": g.unresolved.len(),

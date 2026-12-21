@@ -4,7 +4,7 @@
 use super::json::{self, J};
 use super::{Cite, Graph, Node, SourceFile, line_count};
 use crate::conventions::{Conventions, Preset, glob};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 /// A directory with a `package.json` or `go.mod`.
 pub struct Package {
@@ -157,6 +157,7 @@ fn targets(v: &serde_json::Value) -> Option<Vec<String>> {
 
 pub struct Packages {
     pub list: Vec<Package>,
+    by_dir: HashMap<String, usize>,
     /// The package names the `dependencies`, `devDependencies`, `peerDependencies` and
     /// `optionalDependencies` of the tracked `package.json` files declare: the packages outside
     /// the repository an import may name.
@@ -166,10 +167,16 @@ pub struct Packages {
 impl Packages {
     /// The innermost package containing `path`.
     pub fn of(&self, path: &str) -> Option<&Package> {
-        self.list
-            .iter()
-            .filter(|p| p.dir.is_empty() || is_below(path, &p.dir))
-            .max_by_key(|p| p.dir.len())
+        let mut dir = dir_of(path);
+        loop {
+            if let Some(&i) = self.by_dir.get(dir) {
+                return Some(&self.list[i]);
+            }
+            if dir.is_empty() {
+                return None;
+            }
+            dir = dir_of(dir);
+        }
     }
 
     pub fn by_name(&self, name: &str) -> Option<&Package> {
@@ -184,6 +191,13 @@ impl Packages {
 /// Whether `path` lies below the directory `dir`.
 pub fn is_below(path: &str, dir: &str) -> bool {
     path.strip_prefix(dir).is_some_and(|r| r.starts_with('/'))
+}
+
+/// ls-tree emits complete paths in byte order, including the slash after a directory.
+pub fn below<'a>(paths: &'a [String], prefix: &str) -> &'a [String] {
+    let start = paths.partition_point(|p| p.as_str() < prefix);
+    let rest = &paths[start..];
+    &rest[..rest.partition_point(|p| p.starts_with(prefix))]
 }
 
 fn dir_of(path: &str) -> &str {
@@ -287,6 +301,7 @@ pub fn packages(
     paths: &[String],
     files: &BTreeMap<&str, &SourceFile>,
     conv: &Conventions,
+    coverage: &mut super::Coverage,
 ) -> Packages {
     let exists: BTreeSet<&str> = paths.iter().map(String::as_str).collect();
     let app_ids = if conv.services.extend_dir_name {
@@ -318,6 +333,11 @@ pub fn packages(
             continue;
         }
         let manifest = serde_json::from_str::<serde_json::Value>(text).ok();
+        if manifest.is_none() && files.contains_key(p.as_str()) {
+            coverage
+                .skipped
+                .insert(p.clone(), "invalid package manifest".into());
+        }
         let field = |k: &str| manifest.as_ref().and_then(|v| v.get(k));
         for deps in [
             "dependencies",
@@ -368,7 +388,7 @@ pub fn packages(
             ] {
                 let root = join(&dir, sub);
                 let probe = format!("{root}/");
-                if paths.iter().any(|q| q.starts_with(&probe)) {
+                if !below(paths, &probe).is_empty() {
                     route_roots.push((root, prefix.to_string()));
                 }
             }
@@ -381,7 +401,17 @@ pub fn packages(
             exports,
         });
     }
-    Packages { list, declared }
+    // Keep the last manifest in a directory, as when resolving by longest prefix.
+    let by_dir = list
+        .iter()
+        .enumerate()
+        .map(|(i, p)| (p.dir.clone(), i))
+        .collect();
+    Packages {
+        list,
+        declared,
+        by_dir,
+    }
 }
 
 /// The node of service `id`, cited where it was first seen.
@@ -401,18 +431,13 @@ pub fn service_node(g: &mut Graph, id: &str, cite: Cite, rule: &str) -> usize {
 }
 
 /// Rule `acl.callers`: in a file an allow list names, every object with both of its paths lets
-/// each caller at its `callers` path invoke the app id at its `app` path. A file that does not
-/// name the last key of `callers` is not read.
+/// each caller at its `callers` path invoke the app id at its `app` path.
 pub fn acl(g: &mut Graph, files: &BTreeMap<&str, &SourceFile>, conv: &Conventions) {
     for a in &conv.allow_lists {
         let app: Vec<&str> = a.app.split('.').collect();
         let callers: Vec<&str> = a.callers.split('.').collect();
-        let mention = format!("\"{}\"", callers.last().copied().unwrap_or_default());
         for (path, f) in files {
-            if !(path.ends_with(".json")
-                && a.files.iter().any(|p| glob(p, path))
-                && f.text.contains(&mention))
-            {
+            if !(path.ends_with(".json") && a.files.iter().any(|p| glob(p, path))) {
                 continue;
             }
             let Ok(doc) = json::parse(&f.text) else {
@@ -436,10 +461,33 @@ pub fn acl(g: &mut Graph, files: &BTreeMap<&str, &SourceFile>, conv: &Convention
                 end: j.end,
             };
             for (app, callers) in &found {
-                let Some(id) = app.str() else { continue };
+                let Some(id) = app.str().filter(|s| !s.is_empty()) else {
+                    g.unresolved(
+                        "acl.callers",
+                        cite(app),
+                        "the allow list needs a string app id".into(),
+                        a.app.clone(),
+                    );
+                    continue;
+                };
+                if !matches!(callers.kind, json::Kind::Array(_))
+                    || callers
+                        .items()
+                        .iter()
+                        .any(|c| c.str().is_none_or(str::is_empty))
+                {
+                    g.unresolved(
+                        "acl.callers",
+                        cite(callers),
+                        "the caller list must be an array of service ids".into(),
+                        a.callers.clone(),
+                    );
+                }
                 let callee = service_node(g, id, cite(app), "acl.callers");
                 for c in callers.items() {
-                    let Some(caller) = c.str() else { continue };
+                    let Some(caller) = c.str().filter(|s| !s.is_empty()) else {
+                        continue;
+                    };
                     let src = service_node(g, caller, cite(c), "acl.callers");
                     g.edge(
                         "allows",

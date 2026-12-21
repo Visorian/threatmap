@@ -41,7 +41,7 @@ pub struct Blob {
     /// Indexed as chunks; otherwise read only by the interface graph rules.
     #[cfg(feature = "full")]
     pub indexed: bool,
-    /// Its content is read; a contract file above the size limits is paired by blob id only.
+    /// Whether to fetch its bytes. Contracts and middleware can be tracked by ID alone.
     pub read: bool,
 }
 
@@ -73,17 +73,29 @@ fn httproute_files(repo: &str, sha: &str) -> Result<HashSet<String>> {
         .collect())
 }
 
+pub struct Tracked {
+    pub blobs: Vec<Blob>,
+    pub paths: Vec<String>,
+    #[cfg(feature = "full")]
+    pub skipped: Vec<String>,
+    pub coverage: graph::Coverage,
+}
+
 /// Regular files tracked at `sha` within the size limit that the corpus `filter` takes, or within
 /// the graph's limit that the interface graph reads, in path order; the UTF-8 paths of all
 /// regular tracked files; and the escaped paths of otherwise eligible files whose path is not
 /// UTF-8. Without a filter, only the files the graph reads are listed, and no escaped paths.
+/// If requested, collect extra scripts for caller evidence in the same tree walk. These files
+/// have their own parsing limit and must never expand the graph's inputs.
 pub fn tracked_blobs(
     repo: &str,
     sha: &str,
     max_bytes: u64,
     conv: &Conventions,
     filter: Option<&dyn Fn(&str) -> bool>,
-) -> Result<(Vec<Blob>, Vec<String>, Vec<String>)> {
+    mut evidence: Option<&mut Vec<Blob>>,
+) -> Result<Tracked> {
+    let mut coverage = graph::Coverage::default();
     let mut all = Vec::new();
     let httproutes = if conv.enabled(conventions::Preset::GatewayApi) {
         httproute_files(repo, sha)?
@@ -92,6 +104,7 @@ pub fn tracked_blobs(
     };
     let out = git_bytes(repo, &["ls-tree", "-r", "-l", "-z", "--full-tree", sha])?;
     let mut blobs = Vec::new();
+    #[cfg(feature = "full")]
     let mut skipped = Vec::new();
     for entry in out.split(|&b| b == 0).filter(|e| !e.is_empty()) {
         let tab = entry
@@ -107,12 +120,40 @@ pub fn tracked_blobs(
         // Symlinks (120000) and submodules (160000) are not regular blobs.
         let regular = kind == "blob" && (mode == "100644" || mode == "100755");
         if !regular {
+            if mode == "120000" {
+                let path = String::from_utf8_lossy(path_bytes);
+                if graph::wanted(&path, conv) || graph::guard::middleware(&path, conv) {
+                    coverage
+                        .skipped
+                        .insert(path.into_owned(), "symbolic link".into());
+                }
+            }
             continue;
         }
+        coverage.tracked += 1;
         let size = size.parse::<u64>()?;
         let corpus = |p: &str| size <= max_bytes && filter.is_some_and(|f| f(p));
         let Ok(path) = std::str::from_utf8(path_bytes) else {
-            if corpus(&String::from_utf8_lossy(path_bytes)) {
+            if evidence.is_some()
+                && graph::SCRIPT_EXTS
+                    .iter()
+                    .any(|e| path_bytes.ends_with(e.as_bytes()))
+            {
+                bail!(
+                    "cannot search caller evidence in non-UTF-8 path {}",
+                    path_bytes.escape_ascii()
+                );
+            }
+            let path = String::from_utf8_lossy(path_bytes);
+            if graph::wanted(&path, conv) || graph::guard::middleware(&path, conv) {
+                coverage.selected += 1;
+                coverage.skipped.insert(
+                    path_bytes.escape_ascii().to_string(),
+                    "non-UTF-8 path".into(),
+                );
+            }
+            #[cfg(feature = "full")]
+            if corpus(&path) {
                 skipped.push(path_bytes.escape_ascii().to_string());
             }
             continue;
@@ -128,11 +169,38 @@ pub fn tracked_blobs(
         } else {
             max_bytes
         };
-        let read =
-            indexed || (size <= limit && graph::wants(path, conv, |q| httproutes.contains(q)));
-        // A contract file is paired by its blob id alone, whatever its size.
-        if read || (graph::config::contract_root(path, conv).is_some() && graph::wanted(path, conv))
+        let selected = graph::wants(path, conv, |q| httproutes.contains(q));
+        let middleware = graph::guard::middleware(path, conv);
+        let graph_read = size <= limit && selected;
+        let read = indexed || graph_read;
+        if selected || middleware {
+            coverage.selected += 1;
+            if graph_read {
+                coverage.read += 1;
+            } else {
+                let reason = if size > limit {
+                    format!("{size} bytes exceeds the {limit} byte limit")
+                } else {
+                    "middleware outside parsed sources".into()
+                };
+                coverage.skipped.insert(path.to_string(), reason);
+            }
+        }
+        if let Some(extra) = evidence.as_deref_mut()
+            && !read
+            && size <= GRAPH_MAX_FILE_BYTES
+            && graph::evidence_parses(path)
         {
+            extra.push(Blob {
+                oid: oid.to_string(),
+                path: path.to_string(),
+                #[cfg(feature = "full")]
+                indexed: false,
+                read: true,
+            });
+        }
+        // A contract file is paired by its blob id alone, whatever its size.
+        if read || middleware || (selected && graph::config::contract_root(path, conv).is_some()) {
             blobs.push(Blob {
                 oid: oid.to_string(),
                 path: path.to_string(),
@@ -142,7 +210,13 @@ pub fn tracked_blobs(
             });
         }
     }
-    Ok((blobs, all, skipped))
+    Ok(Tracked {
+        blobs,
+        paths: all,
+        #[cfg(feature = "full")]
+        skipped,
+        coverage,
+    })
 }
 
 /// A blob's text: valid UTF-8 is taken as it is, anything else with replacement characters.
@@ -238,8 +312,7 @@ pub fn graph_of(
     Ok((sha, g, loaded))
 }
 
-/// The files the interface graph read at earlier revisions of one run, with the syntax trees of
-/// their Go files, by path.
+/// Files and reusable syntax trees of the preceding revision, by path.
 #[derive(Default)]
 pub struct GraphFiles(HashMap<String, graph::SourceFile>);
 
@@ -247,7 +320,7 @@ pub struct GraphFiles(HashMap<String, graph::SourceFile>);
 /// and the digests of the evidence `selectors` at the revision (see [`crate::evidence`]).
 /// With no graph requested (`kept` is `None`), compute only the evidence digests.
 /// Files in `kept` that this revision reads as they are, by blob id, are not read again, nor
-/// parsed again if they are Go files; the others are dropped before this revision's are read,
+/// parsed again if their syntax trees were retained; the others are dropped before this revision's are read,
 /// so `kept` holds no more than one revision's files, which it keeps for the next.
 pub fn graph_with(
     repo: &str,
@@ -273,7 +346,20 @@ pub fn graph_with(
     let mut scratch = GraphFiles::default();
     let kept = kept.unwrap_or(&mut scratch);
     // With no corpus filter, tracked_blobs selects only graph inputs.
-    let (blobs, all_paths, _) = tracked_blobs(repo, sha, max_file, conv, None)?;
+    let mut extra = Vec::new();
+    let Tracked {
+        blobs,
+        paths: all_paths,
+        coverage,
+        ..
+    } = tracked_blobs(
+        repo,
+        sha,
+        max_file,
+        conv,
+        None,
+        (!callers.is_empty()).then_some(&mut extra),
+    )?;
     let wanted: HashMap<&str, &Blob> = blobs.iter().map(|b| (b.path.as_str(), b)).collect();
     kept.0.retain(|path, f| {
         wanted
@@ -288,12 +374,12 @@ pub fn graph_with(
     for (b, bytes) in missing.into_iter().zip(contents) {
         kept.0.insert(
             b.path.clone(),
-            graph::SourceFile::new(b.path.clone(), b.oid.clone(), text_of(bytes), b.read),
+            graph::SourceFile::new(b.path.clone(), b.oid.clone(), bytes, b.read),
         );
     }
     let files: Vec<&graph::SourceFile> = blobs.iter().map(|b| &kept.0[&b.path]).collect();
     let g = if build_graph {
-        graph::extract(&all_paths, &files, threads, conv)
+        graph::extract(&all_paths, &files, threads, conv, coverage)
     } else {
         graph::Graph::default()
     };
@@ -302,13 +388,20 @@ pub fn graph_with(
     let found = if callers.is_empty() {
         graph::Found::new()
     } else {
-        let extra = evidence_files(repo, sha, &wanted)?;
+        let contents = read_blobs(repo, &extra)?;
+        let extra: Vec<_> = extra
+            .into_iter()
+            .zip(contents)
+            .map(|(b, bytes)| graph::SourceFile::new(b.path, b.oid, bytes, true))
+            .collect();
         let tsconfigs = crate::evidence::tsconfigs(repo, sha, &all_paths)?;
-        let mut escaped = None;
-        let mut grep = |names: &std::collections::BTreeSet<String>,
-                        stems: &std::collections::BTreeSet<String>,
+        let mut extensions = None;
+        let mut grep = |names: &mut graph::Mentions,
+                        stems: &mut graph::Mentions,
                         parsed: &dyn Fn(&str) -> bool| {
-            crate::evidence::mentions(repo, sha, names, stems, parsed, &mut escaped)
+            let extensions = extensions
+                .get_or_insert_with(|| crate::evidence::unparsed_extensions(&all_paths, parsed));
+            crate::evidence::mentions(repo, sha, names, stems, parsed, extensions)
         };
         let beyond = graph::Beyond {
             files: &extra,
@@ -320,53 +413,6 @@ pub fn graph_with(
     };
     let digests = crate::evidence::digests(repo, sha, selectors, &found)?;
     Ok((g, digests))
-}
-
-/// Script files tracked at `sha` that `callers:` evidence parses and the graph does not read
-/// (`graph` holds those it reads, by path): test and fixture paths, files over the graph's size
-/// limit, `.tsx`, `.jsx`, `.cts`, `.cjs` and the like (see [`graph::evidence_parses`]). A file
-/// above [`GRAPH_MAX_FILE_BYTES`] is left to the word search.
-fn evidence_files(
-    repo: &str,
-    sha: &str,
-    graph: &HashMap<&str, &Blob>,
-) -> Result<Vec<graph::SourceFile>> {
-    let out = git_bytes(repo, &["ls-tree", "-r", "-l", "-z", "--full-tree", sha])?;
-    let mut blobs = Vec::new();
-    for entry in out.split(|&b| b == 0).filter(|e| !e.is_empty()) {
-        let tab = entry
-            .iter()
-            .position(|&b| b == b'\t')
-            .context("malformed ls-tree entry")?;
-        let head = std::str::from_utf8(&entry[..tab])?;
-        let Ok(path) = std::str::from_utf8(&entry[tab + 1..]) else {
-            continue;
-        };
-        let fields: Vec<&str> = head.split_whitespace().collect();
-        let [mode, "blob", oid, size] = fields[..] else {
-            continue;
-        };
-        if !matches!(mode, "100644" | "100755")
-            || !graph::evidence_parses(path)
-            || graph.get(path).is_some_and(|b| b.read)
-            || size.parse::<u64>()? > GRAPH_MAX_FILE_BYTES
-        {
-            continue;
-        }
-        blobs.push(Blob {
-            oid: oid.to_string(),
-            path: path.to_string(),
-            #[cfg(feature = "full")]
-            indexed: false,
-            read: true,
-        });
-    }
-    let contents = read_blobs(repo, &blobs)?;
-    Ok(blobs
-        .into_iter()
-        .zip(contents)
-        .map(|(b, bytes)| graph::SourceFile::new(b.path, b.oid, text_of(bytes), true))
-        .collect())
 }
 
 const GRAPH_SPEC: Spec = Spec {
@@ -414,6 +460,16 @@ pub fn graph_run(raw: &[String]) -> Result<()> {
         a.opt("conventions"),
     )?;
     eprintln!("conventions: {}", loaded.describe());
+    eprintln!(
+        "graph inputs: {} tracked, {} selected, {} read, {} skipped",
+        g.coverage.tracked,
+        g.coverage.selected,
+        g.coverage.read,
+        g.coverage.skipped.len()
+    );
+    for (path, reason) in &g.coverage.skipped {
+        eprintln!("skipped {path:?}: {reason}");
+    }
     eprintln!(
         "{sha}: {} nodes, {} edges, {} unresolved in {:.2}s",
         g.nodes.len(),

@@ -14,6 +14,14 @@ const MIDDLEWARE: &str = "guard.middleware";
 const CALL: &str = "guard.call";
 const OPTION: &str = "guard.option";
 
+pub fn middleware(path: &str, conv: &Conventions) -> bool {
+    conv.guards
+        .iter()
+        .filter_map(|g| g.middleware.as_ref())
+        .flatten()
+        .any(|pattern| glob(pattern, path))
+}
+
 /// The detail of a `guards` edge: `<blob id> <path>` of each module implementing the guard, one
 /// line each in path order, from pairs of path and blob id.
 pub fn implementations_detail<'a>(modules: impl IntoIterator<Item = (&'a str, &'a str)>) -> String {
@@ -160,7 +168,7 @@ pub fn extract(
         });
     }
     for ((name, route), (rule, cite, modules)) in covered {
-        // Modules the graph has no file of carry no blob id and are left out.
+        // Include middleware tracked by blob ID alone.
         let detail = implementations_detail(
             modules
                 .into_iter()

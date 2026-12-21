@@ -21,7 +21,7 @@ In model pages, change the existing generated block markers to `<!-- threatmap:s
 
 This workflow checks a consumer repository (`shop`) against a portable graph published by `billing`. `THREATMAP_TOKEN` needs read access to Threatmap releases, and `BILLING_TOKEN` needs read access to `billing`'s workflow artifacts.
 
-The job compares the pull request merge commit (`github.sha`) against its first parent (`HEAD^1`, the base branch tip) using `fetch-depth: 2`. Both commits contain everything already merged to the base branch, so base changes never appear as removals and conflicts with recent base commits surface immediately. Using the base tip's report as `--baseline` keeps existing findings out of the gate unless an exception has expired. Run [model review](model.md#run-the-review) and the check job periodically to catch deadlines between commits.
+The job compares the pull request merge commit (`github.sha`) against its first parent (`HEAD^1`, the base branch tip) using `fetch-depth: 2`. Both commits contain everything already merged to the base branch, so base changes never appear as removals and conflicts with recent base commits surface immediately. A single `diff --fail-on-new` invocation uses the base policy for both graphs and reuses unchanged inputs. Run [model review](model.md#run-the-review) and the check job periodically to catch deadlines between commits.
 
 Fork pull requests lack secrets and receive a read-only token, so `if:` skips the job for forks instead of exposing secrets via `pull_request_target`. Run checks on the base branch after merging fork pull requests.
 
@@ -30,13 +30,11 @@ name: Interfaces
 on: pull_request
 permissions:
   contents: read
-  pull-requests: write
 concurrency:
   group: interfaces-${{ github.event.pull_request.number }}
   cancel-in-progress: true
 jobs:
   interfaces:
-    if: github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     env:
@@ -73,31 +71,22 @@ jobs:
           fi
           gh api "repos/example/billing/actions/artifacts/$id/zip" > "$RUNNER_TEMP/graph.zip"
           unzip -q "$RUNNER_TEMP/graph.zip" -d "$RUNNER_TEMP"
-      - name: Check
+      - name: Check boundaries and summarize the diff
         run: |
-          threatmap flows --repo "shop=.@$BASE" --graph "billing=$RUNNER_TEMP/billing.graph" \
-            --check --json > "$RUNNER_TEMP/base.json" || [ $? -eq 1 ]
-          threatmap flows --repo "shop=.@$HEAD" --graph "billing=$RUNNER_TEMP/billing.graph" \
-            --check --baseline "$RUNNER_TEMP/base.json"
-      - name: Interface diff
-        if: ${{ !cancelled() }}
-        env:
-          GH_TOKEN: ${{ github.token }}
-          PR: ${{ github.event.pull_request.number }}
-        run: |
+          set -euo pipefail
+          status=0
           threatmap diff --repo shop=. --base "$BASE" --head "$HEAD" \
-            --graph "billing=$RUNNER_TEMP/billing.graph" > interface-diff.md
-          cat interface-diff.md >> "$GITHUB_STEP_SUMMARY"
-          gh pr comment "$PR" --repo "$GITHUB_REPOSITORY" --body-file interface-diff.md \
-            --edit-last --create-if-none
+            --graph "billing=$RUNNER_TEMP/billing.graph" --fail-on-new \
+            > "$RUNNER_TEMP/interface-diff.md" || status=$?
+          cat "$RUNNER_TEMP/interface-diff.md" >> "$GITHUB_STEP_SUMMARY"
+          exit "$status"
 ```
 
-Notes on customizing this workflow:
-
-- Name every repository explicitly (`shop=`, `billing=`) unless its `.threatmap.toml` sets `name`, because finding IDs embed the repository name.
-- `flows --check` applies each revision's own `.threatmap-checks.toml`, while `diff` applies base's file to both revisions. Protect `.threatmap-checks.toml` with `CODEOWNERS` so rule edits require review.
-- `|| [ $? -eq 1 ]` allows existing findings in the base report while still failing the step on errors (exit `2`). To keep findings baselined permanently across runs, commit a baseline report and pass it to `--baseline`.
-- Drop the `gh pr comment` command to write the diff to the job summary only, or pass `--fail-on-new` to `threatmap diff` to make `diff` the gating step instead of `flows --check`. Use `diff --json` when feeding an automated reviewer or artifact.
+- Name repositories consistently because finding IDs include repository names.
+- Protect the policy, conventions, model and workflow with required reviews. Keep the binary and any external policy inputs under trusted control. Use a separate `flows --check` run when validating a proposed policy itself.
+- The example needs credentials for private artifacts. Fork PRs lack those secrets. Supply a trusted public graph or arrange a separate trusted scan of the Git objects for those PRs. Keep missing inputs blocking. Never execute PR code in a job with privileged credentials.
+- `diff --fail-on-new` compares findings under one policy. To use a persistent baseline, pass a trusted, previously reviewed report to `flows --check --baseline`.
+- On builds with [strict impact](impact.md#gate-a-pull-request), use `impact --strict --json` in place of the diff command to obtain checks, changed interfaces and model mappings in one pass. Preserve its exit code and store the JSON as a restricted artifact. Use the original PR revisions and fetch their histories as described below.
 
 ## Threat model review
 

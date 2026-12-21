@@ -13,11 +13,11 @@
 use crate::checks::{Accept, Checks};
 use crate::flows::Repo;
 use crate::graph::{
-    BaseUrl, Found, Reference, SCRIPT_EXTS, TsConfigs, has_word, quotes_stem, unescape,
+    BaseUrl, Found, Mentions, Reference, SCRIPT_EXTS, TsConfigs, has_word, quotes_stem, unescape,
 };
 use crate::util::{Args, Spec};
 use anyhow::{Context, Result, bail};
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt::{self, Write as _};
 use std::process::{Command, ExitCode};
 
@@ -245,75 +245,94 @@ pub fn digests(repo: &str, sha: &str, selectors: &[Selector], found: &Found) -> 
     Ok(out)
 }
 
-/// The tracked files of [`SCRIPT_EXTS`] at `sha` that `parsed` does not take, declaration files
-/// aside, that hold one of `names` as a whole word or quote a module specifier of one of `stems`
-/// (see [`quotes_stem`]), identifier escapes read (`\u0073end` is `send`), with their blob ids,
-/// in path order. `escaped` keeps the texts of the files that hold an escape, read on the first
-/// call.
+fn declaration_file(path: &str) -> bool {
+    [".d.ts", ".d.mts", ".d.cts"]
+        .iter()
+        .any(|d| path.ends_with(d))
+}
+
+/// Only search extensions that still have unparsed scripts at this revision.
+pub fn unparsed_extensions(
+    paths: &[String],
+    parsed: &dyn Fn(&str) -> bool,
+) -> BTreeSet<&'static str> {
+    paths
+        .iter()
+        .filter_map(|path| {
+            let ext = SCRIPT_EXTS.into_iter().find(|e| path.ends_with(e))?;
+            (!declaration_file(path) && !parsed(path)).then_some(ext)
+        })
+        .collect()
+}
+
+/// Keep the byte boundaries of Git's `grep -w` for raw matches. A dollar sign, for
+/// example, delimits a Git word even though it can be part of a JavaScript identifier.
+fn raw_word(text: &str, name: &str) -> bool {
+    let word = |b: &u8| b.is_ascii_alphanumeric() || *b == b'_';
+    !name.is_empty()
+        && text.match_indices(name).any(|(i, _)| {
+            !text.as_bytes()[..i].last().is_some_and(word)
+                && !text.as_bytes().get(i + name.len()).is_some_and(word)
+        })
+}
+
+/// Search the unparsed files once for this batch of names and stems, then attribute each
+/// match to the selectors that use it. Escaped identifiers may have no literal match.
 pub fn mentions(
     repo: &str,
     sha: &str,
-    names: &BTreeSet<String>,
-    stems: &BTreeSet<String>,
+    names: &mut Mentions,
+    stems: &mut Mentions,
     parsed: &dyn Fn(&str) -> bool,
-    escaped: &mut Option<Vec<(String, String)>>,
-) -> Result<Vec<(String, String)>> {
-    if names.is_empty() && stems.is_empty() {
-        return Ok(Vec::new());
+    extensions: &BTreeSet<&str>,
+) -> Result<()> {
+    if extensions.is_empty() || (names.is_empty() && stems.is_empty()) {
+        return Ok(());
     }
-    let listed: Vec<&str> = names.iter().map(String::as_str).collect();
-    let mut paths: BTreeSet<String> = if listed.is_empty() {
-        BTreeSet::new()
-    } else {
-        grep_files(repo, sha, true, &listed)?
-            .into_iter()
-            .filter(|p| !parsed(p))
-            .collect()
-    };
-    if !stems.is_empty() {
-        // A stem counts only in a quoted module specifier, which the search cannot tell.
-        let listed: Vec<&str> = stems.iter().map(String::as_str).collect();
-        let found: Vec<String> = grep_files(repo, sha, false, &listed)?
-            .into_iter()
-            .filter(|p| !parsed(p) && !paths.contains(p))
-            .collect();
-        for (p, text) in found.iter().zip(texts_at(repo, sha, &found)?) {
-            let text = unescape(&text);
-            if stems.iter().any(|s| quotes_stem(&text, s)) {
-                paths.insert(p.clone());
+    let patterns: BTreeSet<_> = names
+        .keys()
+        .chain(stems.keys())
+        .map(String::as_str)
+        .chain(["\\u"])
+        .collect();
+    let mut paths = grep_files(repo, sha, extensions, &patterns)?;
+    paths.retain(|p| !parsed(p));
+    // Bound the ls-tree argument list and the number of unparsed texts held at once.
+    for batch in paths.chunks(256) {
+        let refs: Vec<_> = batch.iter().map(String::as_str).collect();
+        let ids = blob_ids(repo, sha, &refs)?;
+        for chunk in refs.chunks(16) {
+            let oids = chunk
+                .iter()
+                .map(|p| {
+                    ids.get(p)
+                        .map(String::as_str)
+                        .context("a file git grep found has no blob id")
+                })
+                .collect::<Result<Vec<_>>>()?;
+            for ((&path, oid), text) in chunk
+                .iter()
+                .zip(&oids)
+                .zip(crate::checkout::blob_texts(repo, &oids)?)
+            {
+                let decoded = unescape(&text);
+                for (word, hits) in &mut *names {
+                    if raw_word(&text, word)
+                        || (matches!(decoded, std::borrow::Cow::Owned(_))
+                            && has_word(&decoded, word))
+                    {
+                        hits.push((path.to_owned(), (*oid).to_owned()));
+                    }
+                }
+                for (stem, hits) in &mut *stems {
+                    if quotes_stem(&decoded, stem) {
+                        hits.push((path.to_owned(), (*oid).to_owned()));
+                    }
+                }
             }
         }
     }
-    if escaped.is_none() {
-        let files: Vec<String> = grep_files(repo, sha, false, &["\\u"])?
-            .into_iter()
-            .filter(|p| !parsed(p))
-            .collect();
-        let texts = texts_at(repo, sha, &files)?;
-        *escaped = Some(
-            files
-                .into_iter()
-                .zip(texts)
-                .map(|(p, text)| (p, unescape(&text).into_owned()))
-                .collect(),
-        );
-    }
-    for (p, text) in escaped.iter().flatten() {
-        if names.iter().any(|w| has_word(text, w)) || stems.iter().any(|s| quotes_stem(text, s)) {
-            paths.insert(p.clone());
-        }
-    }
-    let refs: Vec<&str> = paths.iter().map(String::as_str).collect();
-    let ids = blob_ids(repo, sha, &refs)?;
-    paths
-        .iter()
-        .map(|p| {
-            let oid = ids
-                .get(p.as_str())
-                .context("a file git grep found has no blob id")?;
-            Ok((p.clone(), oid.clone()))
-        })
-        .collect()
+    Ok(())
 }
 
 /// The texts of the files at `paths` tracked at `sha`, in order.
@@ -426,23 +445,23 @@ fn strip_jsonc(text: &str) -> String {
     kept
 }
 
-/// The tracked files of [`SCRIPT_EXTS`] at `sha` that hold one of `patterns` as fixed text, as
-/// a whole word when `word`, declaration files aside. Colour and path quoting are off whatever
-/// Git's configuration says, and any line of output that is no path at `sha` fails the search
-/// rather than being dropped.
-fn grep_files(repo: &str, sha: &str, word: bool, patterns: &[&str]) -> Result<Vec<String>> {
+/// Candidate files containing any fixed pattern. Colour and path quoting are off whatever
+/// Git's configuration says. Unexpected output fails the search.
+fn grep_files(
+    repo: &str,
+    sha: &str,
+    extensions: &BTreeSet<&str>,
+    patterns: &BTreeSet<&str>,
+) -> Result<Vec<String>> {
     let mut c = Command::new("git");
     c.arg("-C")
         .arg(repo)
         .args(["grep", "--no-color", "-l", "-z", "-a", "-F", "--full-name"]);
-    if word {
-        c.arg("-w");
-    }
     for p in patterns {
         c.arg("-e").arg(p);
     }
     c.arg(sha).arg("--");
-    for e in SCRIPT_EXTS {
+    for e in extensions {
         c.arg(format!(":(top,glob)**/*{e}"));
     }
     let out = c.output().context("run git")?;
@@ -468,10 +487,7 @@ fn grep_files(repo: &str, sha: &str, word: bool, patterns: &[&str]) -> Result<Ve
                     String::from_utf8_lossy(e)
                 )
             })?;
-        if ![".d.ts", ".d.mts", ".d.cts"]
-            .iter()
-            .any(|d| path.ends_with(d))
-        {
+        if !declaration_file(path) {
             found.push(path.to_string());
         }
     }
@@ -493,6 +509,7 @@ fn blob_ids<'p>(repo: &str, sha: &str, paths: &[&'p str]) -> Result<HashMap<&'p 
     ];
     args.extend(paths);
     let out = crate::checkout::git_bytes(repo, &args)?;
+    let requested: HashSet<_> = paths.iter().copied().collect();
     let mut found: HashMap<&str, String> = HashMap::new();
     for entry in out.split(|&b| b == 0).filter(|e| !e.is_empty()) {
         let Some(tab) = entry.iter().position(|&b| b == b'\t') else {
@@ -503,7 +520,10 @@ fn blob_ids<'p>(repo: &str, sha: &str, paths: &[&'p str]) -> Result<HashMap<&'p 
         let [_, "blob", oid] = head.split_whitespace().collect::<Vec<_>>()[..] else {
             continue;
         };
-        if let Some(&p) = paths.iter().find(|p| p.as_bytes() == path) {
+        if let Some(&p) = std::str::from_utf8(path)
+            .ok()
+            .and_then(|p| requested.get(p))
+        {
             found.insert(p, oid.to_string());
         }
     }

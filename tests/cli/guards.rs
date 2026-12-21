@@ -306,11 +306,27 @@ kind = "acyclic"
         a.extend(more);
         serde_json::from_slice(&run(plain(&a)).stdout).unwrap()
     };
-    assert_eq!(flows(&with), flows(&[]));
+    let compare = |mut a: Value, mut b: Value| {
+        // Declared guards and their edges count toward graph coverage only.
+        for key in ["nodes", "edges"] {
+            let count = |v: &mut Value| {
+                v["repos"][0]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove(key)
+                    .unwrap()
+                    .as_u64()
+                    .unwrap()
+            };
+            assert!(count(&mut a) > count(&mut b));
+        }
+        assert_eq!(a, b);
+    };
+    compare(flows(&with), flows(&[]));
     let (code, guarded) = report(&["--repo", r, with[0], with[1]]);
     let (plain_code, unguarded) = report(&["--repo", r]);
     assert_eq!(code, plain_code);
-    assert_eq!(guarded, unguarded);
+    compare(guarded.clone(), unguarded);
     assert_eq!(rule_items(&guarded, "items").len(), 3, "{guarded}");
 }
 
@@ -444,6 +460,11 @@ fn a_guarded_rule_reports_each_route_of_its_scope_no_listed_guard_covers() {
     let tmp = TempDir::new("guards-rule");
     let repo = tmp.path("harbor");
     harbor(&repo, &format!("{CONVENTIONS}{GUARDS}"));
+    write(
+        &repo,
+        "services/plaza/routes/void.post.ts",
+        "const scope = void 0\nexport default defineRoute({ teamScope: scope, handler: async () => ({}) })\n",
+    );
     write(&repo, ".threatmap-checks.toml", RULES);
     commit_all(&repo, "rules");
     let (code, r) = report(&["--repo", repo.to_str().unwrap()]);
@@ -455,6 +476,7 @@ fn a_guarded_rule_reports_each_route_of_its_scope_no_listed_guard_covers() {
         id("plaza-guarded", SOMETIMES),
         id("plaza-guarded", MAYBE),
         id("plaza-guarded", STATUS),
+        id("plaza-guarded", "route:services/plaza/routes/void.post.ts"),
         // A middleware glob that matches no file covers nothing.
         id("ledger-retired", BALANCE),
         id("ledger-retired", INVOICE),
@@ -487,7 +509,7 @@ fn a_guarded_rule_reports_each_route_of_its_scope_no_listed_guard_covers() {
     let (code, r) = report(&["--repo", repo.to_str().unwrap()]);
     assert_eq!(code, 1);
     assert_eq!(rule_items(&r, "accepted"), [id("plaza-guarded", STATUS)]);
-    assert_eq!(rule_items(&r, "items").len(), 6);
+    assert_eq!(rule_items(&r, "items").len(), 7);
 }
 
 #[test]

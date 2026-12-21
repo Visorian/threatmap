@@ -475,3 +475,98 @@ fn trust_lines_may_assign_with_equals_and_name_callers_in_any_case() {
         ]
     );
 }
+
+#[test]
+fn go_uses_resolve_by_directory_and_import_path_even_when_package_names_repeat() {
+    let tmp = TempDir::new("go-packages");
+    let repo = tmp.path("repo");
+    init(&repo);
+    write(
+        &repo,
+        ".threatmap.toml",
+        r#"[go.operations]
+type = "Endpoint"
+name = "Name"
+method = "Method"
+path = "Path"
+"#,
+    );
+    write(&repo, "go.mod", "module example.com/shop\n\ngo 1.24\n");
+    for area in ["orders", "events"] {
+        write(
+            &repo,
+            &format!("{area}/ops.go"),
+            &format!(
+                r#"package api
+type Endpoint struct {{ Name, Method, Path string }}
+var Read = Endpoint{{Name: "{area}", Method: "GET", Path: "/{area}"}}
+func Get() Endpoint {{ return Read }}
+"#
+            ),
+        );
+    }
+    write(
+        &repo,
+        "app/show.go",
+        r#"package app
+import (
+    "example.com/shop/events"
+    orders "example.com/shop/orders"
+    other "example.com/other/events"
+)
+func Events() string { return api.Read.Path }
+func Orders() string { return orders.Read.Path }
+func External() string { return other.Read.Path }
+"#,
+    );
+    commit_all(&repo, "separate packages with the same name");
+    assert_eq!(
+        edges(&graph(&repo, &[]), "go.operation-use"),
+        [
+            "module:app/show.go -> operation:go:events:events at app/show.go:[7,7]",
+            "module:app/show.go -> operation:go:orders:orders at app/show.go:[8,8]",
+            "module:events/ops.go -> operation:go:events:events at events/ops.go:[4,4]",
+            "module:orders/ops.go -> operation:go:orders:orders at orders/ops.go:[4,4]",
+        ]
+    );
+}
+
+#[test]
+fn openapi_yaml_comments_keep_the_route_and_method_citation_for_a_reexport() {
+    let tmp = TempDir::new("openapi-yaml");
+    let repo = tmp.path("repo");
+    init(&repo);
+    service(&repo, "services/api", &["list.get.ts"]);
+    write(
+        &repo,
+        "services/api/routes/v2/list.get.ts",
+        "export { default } from '../list.get'\n",
+    );
+    write(
+        &repo,
+        "services/api/openapi.yaml",
+        "openapi: 3.1.0
+paths: # documented paths
+  /v2/list: # new route
+    get: # alias
+      operationId: list # client name
+      responses: {}
+",
+    );
+    write(&repo, "openapi/broken.yaml", "openapi: 3.1.0\npaths: [\n");
+    commit_all(&repo, "document the alias");
+    let g = graph(&repo, &[]);
+    assert_eq!(
+        edges(&g, "openapi.serve"),
+        [
+            "operation:openapi:services/api/openapi.yaml#GET /v2/list -> route:services/api/routes/v2/list.get.ts at services/api/openapi.yaml:[4,6]"
+        ]
+    );
+    assert!(
+        g.iter()
+            .any(|v| v["rule"] == "openapi.operation" && v["name"] == "list")
+    );
+    assert!(g.iter().any(|v| v["rule"] == "openapi.operation"
+        && v["type"] == "unresolved"
+        && v["file"] == "openapi/broken.yaml"));
+}

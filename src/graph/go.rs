@@ -10,7 +10,7 @@ use tree_sitter::{Node as TsNode, Tree};
 struct GoFile<'a> {
     f: &'a SourceFile,
     tree: &'a Tree,
-    package: String,
+    package: &'a str,
 }
 
 fn kids<'t>(n: TsNode<'t>) -> Vec<TsNode<'t>> {
@@ -99,8 +99,13 @@ pub fn extract(g: &mut Graph, files: &[&SourceFile], conv: &GoOperations, thread
         .iter()
         .filter(|f| f.path.ends_with("go.mod"))
         .filter_map(|f| {
-            let m = f.text.lines().find_map(|l| l.strip_prefix("module "))?;
-            Some((dir(&f.path), m.trim().to_string()))
+            let m = f.text.lines().find_map(|l| {
+                let mut fields = l.split_whitespace();
+                (fields.next()? == "module")
+                    .then(|| fields.next())
+                    .flatten()
+            })?;
+            Some((dir(&f.path), m.trim_matches('"').to_string()))
         })
         .collect();
     let todo: Vec<&SourceFile> = files
@@ -113,11 +118,17 @@ pub fn extract(g: &mut Graph, files: &[&SourceFile], conv: &GoOperations, thread
         .into_iter()
         .zip(trees)
         .map(|(f, tree)| {
+            if tree.root_node().has_error() {
+                g.coverage
+                    .skipped
+                    .entry(f.path.clone())
+                    .or_insert_with(|| "Go syntax error".into());
+            }
             let package = kids(tree.root_node())
                 .into_iter()
                 .find(|n| n.kind() == "package_clause")
                 .and_then(|p| p.named_child(0))
-                .map(|n| f.text[n.byte_range()].to_string())
+                .map(|n| &f.text[n.byte_range()])
                 .unwrap_or_default();
             GoFile { f, tree, package }
         })
@@ -125,17 +136,34 @@ pub fn extract(g: &mut Graph, files: &[&SourceFile], conv: &GoOperations, thread
     if gofiles.is_empty() {
         return;
     }
-    let module_of = |p: &str| {
+    let module = |p: &str| {
         modules
             .iter()
             .filter(|(d, _)| d.is_empty() || is_below(p, d))
             .max_by_key(|(d, _)| d.len())
-            .map(|(_, m)| m.clone())
     };
-    // Package scopes by directory.
+    let module_of = |p: &str| module(p).map(|(_, m)| m.clone());
+    // Go package names can repeat across directories. Resolve imports against
+    // the full path under the nearest go.mod, then use the directory as identity.
+    let mut packages: HashMap<String, Vec<(&str, &str)>> = HashMap::new();
     let mut scopes: BTreeMap<&str, Scope> = BTreeMap::new();
     for (fi, gf) in gofiles.iter().enumerate() {
-        let scope = scopes.entry(dir(&gf.f.path)).or_default();
+        let directory = dir(&gf.f.path);
+        let scope = scopes.entry(directory).or_insert_with(|| {
+            if let Some((root, name)) = module(&gf.f.path) {
+                let relative = directory[root.len()..].trim_start_matches('/');
+                let path = if relative.is_empty() {
+                    name.clone()
+                } else {
+                    format!("{name}/{relative}")
+                };
+                packages
+                    .entry(path)
+                    .or_default()
+                    .push((gf.package, directory));
+            }
+            Scope::new()
+        });
         for decl in kids(gf.tree.root_node()) {
             if !matches!(decl.kind(), "const_declaration" | "var_declaration") {
                 continue;
@@ -156,9 +184,9 @@ pub fn extract(g: &mut Graph, files: &[&SourceFile], conv: &GoOperations, thread
         }
     }
 
-    // Operations: name -> (node id, var name, package, dir).
+    // Commands refer to operations by name. Go references use package variables.
     let mut ops: HashMap<String, Vec<usize>> = HashMap::new();
-    let mut vars: HashMap<(String, String), usize> = HashMap::new();
+    let mut vars: HashMap<(&str, &str), usize> = HashMap::new();
     for (fi, gf) in gofiles.iter().enumerate() {
         let scope = &scopes[dir(&gf.f.path)];
         let mut lits = Vec::new();
@@ -233,7 +261,7 @@ pub fn extract(g: &mut Graph, files: &[&SourceFile], conv: &GoOperations, thread
                 })
                 .filter(|p| p.kind() == "var_spec")
                 .and_then(|s| kids(s).into_iter().find(|k| k.kind() == "identifier"))
-                .map(|n| gf.f.text[n.byte_range()].to_string());
+                .map(|n| &gf.f.text[n.byte_range()]);
             let id = g.node(Node {
                 kind: "operation".into(),
                 // Same-named operations of different packages stay apart.
@@ -254,16 +282,38 @@ pub fn extract(g: &mut Graph, files: &[&SourceFile], conv: &GoOperations, thread
             });
             ops.entry(name).or_default().push(id);
             if let Some(v) = var {
-                vars.insert((gf.package.clone(), v), id);
+                vars.insert((dir(&gf.f.path), v), id);
             }
         }
     }
 
     // Uses inside function bodies: `pkg.OpX` from other packages, `OpX` within the package.
     for gf in &gofiles {
+        let mut specs = Vec::new();
         let mut bodies = Vec::new();
-        all_of(gf.tree.root_node(), "function_declaration", &mut bodies);
-        all_of(gf.tree.root_node(), "method_declaration", &mut bodies);
+        for decl in kids(gf.tree.root_node()) {
+            match decl.kind() {
+                "import_declaration" => all_of(decl, "import_spec", &mut specs),
+                "function_declaration" | "method_declaration" => bodies.push(decl),
+                _ => {}
+            }
+        }
+        let mut imports: HashMap<&str, Vec<&str>> = HashMap::new();
+        for spec in specs {
+            let Some(path) = spec.child_by_field_name("path") else {
+                continue;
+            };
+            let path = gf.f.text[path.byte_range()].trim_matches(['"', '`']);
+            let alias = spec
+                .child_by_field_name("name")
+                .map(|n| &gf.f.text[n.byte_range()]);
+            for &(package, directory) in packages.get(path).into_iter().flatten() {
+                imports
+                    .entry(alias.unwrap_or(package))
+                    .or_default()
+                    .push(directory);
+            }
+        }
         let mut seen = std::collections::BTreeSet::new();
         for b in bodies {
             let fname = b
@@ -274,8 +324,7 @@ pub fn extract(g: &mut Graph, files: &[&SourceFile], conv: &GoOperations, thread
                 continue;
             };
             let mut refs = Vec::new();
-            all_of(body, "selector_expression", &mut refs);
-            all_of(body, "identifier", &mut refs);
+            super::all_of(body, &["selector_expression", "identifier"], &mut refs);
             for r in refs {
                 let key = if r.kind() == "selector_expression" {
                     let (Some(o), Some(f)) = (
@@ -284,17 +333,29 @@ pub fn extract(g: &mut Graph, files: &[&SourceFile], conv: &GoOperations, thread
                     ) else {
                         continue;
                     };
-                    (
-                        gf.f.text[o.byte_range()].to_string(),
-                        gf.f.text[f.byte_range()].to_string(),
-                    )
+                    let qualifier = &gf.f.text[o.byte_range()];
+                    let Some(dirs) = imports.get(qualifier) else {
+                        continue;
+                    };
+                    let field = &gf.f.text[f.byte_range()];
+                    let [directory] = dirs.as_slice() else {
+                        if dirs.iter().any(|d| vars.contains_key(&(*d, field))) {
+                            g.unresolved(
+                                "go.operation-use",
+                                cite(gf.f, r),
+                                "the imported package names multiple directories".into(),
+                                format!("{qualifier}.{field}"),
+                            );
+                        }
+                        continue;
+                    };
+                    (*directory, field)
                 } else {
-                    if r.parent()
-                        .is_some_and(|p| p.kind() == "selector_expression")
-                    {
+                    let name = &gf.f.text[r.byte_range()];
+                    if imports.contains_key(name) {
                         continue;
                     }
-                    (gf.package.clone(), gf.f.text[r.byte_range()].to_string())
+                    (dir(&gf.f.path), name)
                 };
                 let Some(&op) = vars.get(&key) else { continue };
                 let line = r.start_position().row + 1;

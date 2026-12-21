@@ -65,6 +65,8 @@ JSON packs contain `question` or `change`, `revision`, `model`, `dims`, `ranking
 
 ## Offline evaluation
 
+For authored questions, `queries` keeps every supplied file label. `eval` reports how many labels the corpus contains. A missing file counts as a miss, including when every answer to a question is absent.
+
 `threatmap replay` evaluates saved query vectors against one or more snapshots without calling an embedding endpoint. It reports file nDCG@10, packed relevant-file coverage with paired confidence intervals against `score` order, and latency. When the snapshot includes a lexical index, `replay` also compares dense, lexical, and fused rankings.
 
 ```nu

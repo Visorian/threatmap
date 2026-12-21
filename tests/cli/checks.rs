@@ -238,7 +238,7 @@ kind = "acyclic"
         "rule:shop/openapi:violation:shop:module:services/plaza/lib/vaultClient.ts->shop:operation:openapi:services/vault/openapi.json#GET /audit".to_string(),
         "rule:shop/openapi:violation:shop:module:services/plaza/lib/vaultClient.ts->shop:route:services/vault/routes/audit.get.ts".to_string(),
         // `/v2/keys` re-exports the handler of `/keys`.
-        "rule:shop/reexport:violation:shop:route:services/plaza/routes/b.get.ts->shop:route:services/vault/routes/keys/index.get.ts".to_string(),
+        "rule:shop/reexport:violation:shop:route:services/plaza/routes/b.get.ts->shop:route:services/vault/routes/v2/keys.get.ts".to_string(),
         // The ACL declares a call ledger never makes.
         "rule:shop/ledger-vault:violation:allows:shop:ledger->vault".to_string(),
         format!("rule:shop/secrets-ledger-only:violation:{a}->{secrets}"),
@@ -847,6 +847,82 @@ fn unknown_callee(repo: &Path, conventions: &str) -> String {
     write(repo, "services/ledger/routes/balance.get.ts", HANDLER);
     acl(repo, "ledger", &["plaza"]);
     commit_all(repo, "unknown callee")
+}
+
+#[test]
+fn removing_the_last_grant_leaves_a_deny_all_acl_in_the_repo_and_saved_graph() {
+    let tmp = TempDir::new("checks-empty-acl");
+    let repo = tmp.path("shop");
+    init(&repo, CONVENTIONS);
+    service(&repo, "plaza");
+    service(&repo, "vault");
+    write(&repo, "services/vault/routes/secret.get.ts", HANDLER);
+    write(
+        &repo,
+        "services/plaza/routes/home.get.ts",
+        &calling("vault", "/secret"),
+    );
+    acl(&repo, "vault", &["plaza"]);
+    let base = commit_all(&repo, "one grant");
+    acl(&repo, "vault", &[]);
+    let head = commit_all(&repo, "last grant removed");
+    let graph = tmp.path("shop.graph");
+    run(plain(&["graph", "--repo", &p(&repo), "--out", &p(&graph)]));
+    for (flag, source) in [("--repo", &repo), ("--graph", &graph)] {
+        let (code, r) = report(&[flag, &p(source)]);
+        assert_eq!(code, 1, "{r}");
+        let findings = &r["calls_without_allowance"];
+        assert_eq!(findings["count"], 1, "{r}");
+        assert_eq!(
+            findings["items"][0]["what"],
+            "plaza calls vault without an ACL allowance (1 call site)"
+        );
+    }
+    let (code, changes) = super::diff_checks::diff(&repo, &base, &head);
+    assert_eq!(code, 1, "{changes}");
+}
+
+#[test]
+fn changed_acceptance_evidence_reopens_an_active_baseline_entry() {
+    let tmp = TempDir::new("checks-lapsed");
+    let repo = tmp.path("shop");
+    unknown_callee(&repo, CONVENTIONS);
+    let (_, r) = report(&["--repo", &p(&repo)]);
+    let id = &listed(&r, "unresolved", "items")[0];
+    let baseline = tmp.path("base.json");
+    std::fs::write(&baseline, r.to_string()).unwrap();
+    let file = "services/ledger/routes/balance.get.ts";
+    let digest = git(&repo, &["rev-parse", &format!("HEAD:{file}")]);
+    let digest = digest.trim();
+    let checks = tmp.path("checks.toml");
+    std::fs::write(
+        &checks,
+        format!("[[accept]]\nid = \"{id}\"\nreason = \"reviewed handler\"\nevidence = {{ \"file:{file}\" = \"{digest}\" }}\n"),
+    ).unwrap();
+    let check = || {
+        report(&[
+            "--repo",
+            &p(&repo),
+            "--checks",
+            &p(&checks),
+            "--baseline",
+            &p(&baseline),
+        ])
+    };
+    let (code, held) = check();
+    assert_eq!(code, 0, "{held}");
+    assert_eq!(listed(&held, "unresolved", "accepted"), [id.as_str()]);
+    write(&repo, file, &format!("// handler changed\n{HANDLER}"));
+    commit_all(&repo, "evidence changes");
+    let (code, reopened) = check();
+    assert_eq!(code, 1, "{reopened}");
+    assert_eq!(listed(&reopened, "unresolved", "items"), [id.as_str()]);
+    assert!(
+        item(&reopened, "unresolved", id)["not_accepted"]
+            .as_str()
+            .unwrap()
+            .contains("changed")
+    );
 }
 
 #[test]
@@ -1879,4 +1955,32 @@ to = ["service:vault", "file:services/ops/routes/ping.get.ts"]
     ];
     want.sort();
     assert_eq!(rule_ids(&r), want, "{r}");
+}
+
+#[test]
+fn allow_list_keys_are_decoded_and_malformed_grants_are_reported() {
+    let tmp = TempDir::new("checks-encoded");
+    let repo = tmp.path("shop");
+    init(&repo, CONVENTIONS);
+    service(&repo, "plaza");
+    service(&repo, "vault");
+    write(&repo, "services/vault/routes/secret.get.ts", HANDLER);
+    write(
+        &repo,
+        "services/plaza/routes/home.get.ts",
+        &calling("vault", "/secret"),
+    );
+    let acl = ".ops/vault.json";
+    let policy = r#"{"runtime":{"appId":"vault"},"access":{"c\u0061llers":[]}}"#;
+    write(&repo, acl, policy);
+    commit_all(&repo, "escaped empty caller list");
+    let (code, r) = report(&["--repo", &p(&repo)]);
+    assert_eq!(code, 1, "{r}");
+    assert_eq!(r["calls_without_allowance"]["count"], 1);
+    write(&repo, acl, &policy.replace("[]", r#"["plaza",42]"#));
+    commit_all(&repo, "bad grant among valid callers");
+    let (code, r) = report(&["--repo", &p(&repo)]);
+    assert_eq!(code, 1, "{r}");
+    assert_eq!(r["calls_without_allowance"]["count"], 0);
+    assert_eq!(r["unresolved"]["count"], 1, "{r}");
 }

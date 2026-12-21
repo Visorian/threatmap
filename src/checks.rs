@@ -14,10 +14,11 @@
 //! makes the rule `unproven` for that site.
 
 use crate::evidence::Evidence;
-use crate::flows::{Item, Link, R, World};
+use crate::flows::{CallSite, Item, Link, R, World};
 use crate::graph::Cite;
 use anyhow::{Context, Result, bail};
 use serde::Deserialize;
+use std::cell::LazyCell;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 /// The checks file a revision carries at its root.
@@ -711,7 +712,8 @@ impl Checks {
             for (k, a) in self.accepts.iter().enumerate() {
                 if a.holds(w, i) {
                     held[k] += 1;
-                    accept(i, a, lapses[k].as_deref());
+                    let excess = (held[k] > a.count).then_some("accepted count exceeded");
+                    accept(i, a, lapses[k].as_deref().or(excess));
                 }
             }
         }
@@ -725,7 +727,7 @@ impl Checks {
 }
 
 /// A valid acceptance wins. Otherwise keep the first lapse, prioritizing expiry
-/// because a baseline cannot hold a finding with an expired exception.
+/// because the diff reopens expired exceptions even without a code change.
 pub fn accept(item: &mut Item, a: &Accept, lapse: Option<&str>) {
     if item.state == State::Accepted {
         return;
@@ -927,27 +929,61 @@ pub fn evaluate(
     w: &World,
     checks: &Checks,
     unresolved: &BTreeMap<(usize, usize), String>,
+    routers: &[BTreeMap<String, crate::graph::router::Router<usize>>],
     strict: bool,
 ) -> Result<Vec<Item>> {
     if checks.rules.is_empty() {
         return Ok(Vec::new());
     }
-    let calls = calls(w);
-    let routers: Vec<_> = w
-        .repos
-        .iter()
-        .map(|r| crate::graph::routers(&r.g))
-        .collect();
+    let calls = LazyCell::new(|| calls(w));
+    // Only flows rules need forward traversal. Reverse traversal is needed only
+    // for unresolved calls. Build each index at most once for this report.
+    let forward = LazyCell::new(|| {
+        let mut adj: BTreeMap<R, Vec<usize>> = BTreeMap::new();
+        for (i, l) in w.links.iter().enumerate() {
+            if l.kind != "same-contract" {
+                adj.entry(l.from).or_default().push(i);
+            }
+        }
+        adj
+    });
+    let backward = LazyCell::new(|| {
+        let mut back: BTreeMap<R, Vec<(&Link, bool)>> = BTreeMap::new();
+        for l in &w.links {
+            if l.kind != "same-contract" {
+                back.entry(l.to).or_default().push((l, looks_through(w, l)));
+            }
+        }
+        back
+    });
+    let sites = LazyCell::new(|| {
+        let mut sites = Vec::new();
+        for (&(r, i), id) in unresolved {
+            let u = &w.repos[r].g.unresolved[i];
+            if u.rule.starts_with("invoke.") || u.rule == "http.client" {
+                sites.push((
+                    r,
+                    u,
+                    id,
+                    site_caller(w, r, i),
+                    site_candidates(w, routers, r, i),
+                ));
+            }
+        }
+        sites
+    });
+    let has_imports = LazyCell::new(|| w.links.iter().any(|l| l.kind == "imports"));
     // Services no loaded repository knows a route of: a complete candidate list cannot rule
     // them out as the callee of a site whose callee is unknown.
-    let routed = routed_services(&routers);
-    let routeless: BTreeSet<&str> = w
-        .repos
-        .iter()
-        .flat_map(|r| &r.g.nodes)
-        .filter_map(|n| n.service.as_deref())
-        .filter(|s| !routed.contains(s))
-        .collect();
+    let routeless = LazyCell::new(|| {
+        let routed = routed_services(routers);
+        w.repos
+            .iter()
+            .flat_map(|r| &r.g.nodes)
+            .filter_map(|n| n.service.as_deref())
+            .filter(|s| !routed.contains(s))
+            .collect::<BTreeSet<&str>>()
+    });
     let mut out = Vec::new();
     for rule in &checks.rules {
         let name = rule.name();
@@ -958,23 +994,31 @@ pub fn evaluate(
             None => format!("rule `{name}`"),
         };
         let mut missing = Vec::new();
-        let mut add =
-            |status: Status, identity: String, what: String, cites: Vec<(usize, Cite)>| {
-                let id = format!("rule:{name}:{}:{identity}", status.as_str());
-                let item = found.entry(id.clone()).or_insert_with(|| Item {
-                    what: format!("{prefix}: {what}"),
-                    id,
-                    status,
-                    enforce: rule.enforce,
-                    rule: Some((name.clone(), rule.reference.clone())),
-                    ..Default::default()
-                });
-                for c in cites {
-                    if !item.cites.contains(&c) {
-                        item.cites.push(c);
-                    }
+        let mut add = |status: Status,
+                       identity: String,
+                       what: String,
+                       cites: Vec<(usize, Cite)>,
+                       calls: Vec<CallSite>| {
+            let id = format!("rule:{name}:{}:{identity}", status.as_str());
+            let item = found.entry(id.clone()).or_insert_with(|| Item {
+                what: format!("{prefix}: {what}"),
+                id,
+                status,
+                enforce: rule.enforce,
+                rule: Some((name.clone(), rule.reference.clone())),
+                ..Default::default()
+            });
+            for call in calls {
+                if !item.calls.contains(&call) {
+                    item.calls.push(call);
                 }
-            };
+            }
+            for c in cites {
+                if !item.cites.contains(&c) {
+                    item.cites.push(c);
+                }
+            }
+        };
         if rule.kind == Kind::Guarded {
             for g in guarded(w, &zones, rule, strict, &mut missing)? {
                 let names = rule.guards.join(", ");
@@ -983,12 +1027,14 @@ pub fn evaluate(
                     key(w, g),
                     format!("{} passes none of the guards {names}", w.label(g)),
                     vec![(g.0, w.node(g).cite.clone())],
+                    Vec::new(),
                 );
             }
         } else if rule.kind == Kind::Acyclic {
             let scope = Sel::of(w, &zones, &rule.from, &rule.at, "scope", strict)?;
             missing.extend(scope.missing.iter().cloned());
-            for (members, cites, steps) in cycles(w, &calls, unresolved, &scope.any_service) {
+            for (members, cites, steps, sites) in cycles(w, &calls, unresolved, &scope.any_service)
+            {
                 add(
                     Status::Violation,
                     members.join(","),
@@ -998,6 +1044,7 @@ pub fn evaluate(
                         steps.join(", ")
                     ),
                     cites,
+                    sites,
                 );
             }
         } else {
@@ -1012,6 +1059,8 @@ pub fn evaluate(
             // does not name them all). Other code no service owns may run in a service `from`
             // names in its repository (for `only`, in any): unproven. None when the node may
             // make its calls. A gateway runs in no service.
+            let barred =
+                |n: R, s: &str| (from.nodes.contains(&n) || from.names_service(n.0, s)) != only;
             let start = |n: R| -> Option<Status> {
                 if from.nodes.contains(&n) {
                     return (!only).then_some(Status::Violation);
@@ -1020,21 +1069,35 @@ pub fn evaluate(
                     return only.then_some(Status::Violation);
                 }
                 if let Some(runs) = w.runs_in(n) {
-                    let barred = runs.iter().any(|s| from.names_service(n.0, s) != only);
-                    return barred.then_some(Status::Violation);
+                    return runs
+                        .iter()
+                        .any(|s| barred(n, s))
+                        .then_some(Status::Violation);
                 }
                 if w.node(n).service.is_none() && (only || from.services.contains_key(&n.0)) {
                     return Some(Status::Unproven);
                 }
                 only.then_some(Status::Violation)
             };
-            // Why a start's calls stand as they do, when it is code no service owns.
-            let outside = |n: R, status: Status| match w.runs_in(n) {
-                Some(runs) => format!(
-                    " (shared code that {} import{})",
-                    runs.iter().cloned().collect::<Vec<_>>().join(", "),
-                    if runs.len() == 1 { "s" } else { "" }
-                ),
+            // Attribute each barred importing service separately, even the first
+            // one. An acceptance for one importer must never hold for another.
+            let owners = |n: R| {
+                let runs = w.runs_in(n);
+                runs.into_iter()
+                    .flatten()
+                    .filter(move |s| barred(n, s))
+                    .map(|s| Some(s.as_str()))
+                    .chain(runs.is_none().then_some(None))
+            };
+            let identity = |a: R, b: R, owner: Option<&str>| {
+                let call = format!("{}->{}", key(w, a), key(w, b));
+                match owner {
+                    Some(s) => format!("service:{s}:{call}"),
+                    None => call,
+                }
+            };
+            let outside = |owner: Option<&str>, status: Status| match owner {
+                Some(service) => format!(" (shared code that {service} imports)"),
                 None if status == Status::Unproven => {
                     " (code outside any service, which a caller the rule bars may run)".into()
                 }
@@ -1044,40 +1107,62 @@ pub fn evaluate(
             let allowed = only.then_some(&from.nodes);
             let mut upstream = BTreeMap::new();
             if flows {
-                for (begin, target, path, status, imported) in
-                    chains(w, &start, &to.nodes, allowed, &mut upstream)
-                {
-                    let cites: Vec<(usize, Cite)> = path
-                        .iter()
-                        .filter_map(|&l| w.links[l].cites.first().cloned())
-                        .collect();
+                for (begin, target, path, status, imported) in chains(
+                    w,
+                    &forward,
+                    &start,
+                    &to.nodes,
+                    allowed,
+                    (!sites.is_empty()).then_some(&mut upstream),
+                    *has_imports,
+                ) {
                     let mut steps = vec![w.label(begin)];
                     steps.extend(path.iter().map(|&l| w.label(w.links[l].to)));
-                    let why = if imported {
-                        " (through an import, which does not prove a call)".to_string()
-                    } else {
-                        outside(begin, status)
-                    };
+                    let steps = steps.join(" → ");
                     let status = if imported { Status::Unproven } else { status };
-                    add(
-                        status,
-                        format!("{}->{}", key(w, begin), key(w, target)),
-                        format!(
-                            "{}{why} {} {}: {}",
-                            w.label(begin),
-                            if status == Status::Unproven {
-                                "may reach"
-                            } else {
-                                "reaches"
-                            },
-                            w.label(target),
-                            steps.join(" → ")
-                        ),
-                        cites,
-                    );
+                    for owner in owners(begin) {
+                        let why = if imported {
+                            format!(
+                                "{} (through an import, which does not prove a call)",
+                                outside(owner, Status::Violation)
+                            )
+                        } else {
+                            outside(owner, status)
+                        };
+                        let mut sites = Vec::new();
+                        let mut caller = owner;
+                        for &i in &path {
+                            let link = &w.links[i];
+                            if link.kind == "imports" {
+                                caller = w.node(link.from).service.as_deref().or(caller);
+                            } else if is_call(w, &link.kind, link.from) {
+                                let owner =
+                                    caller.take().filter(|_| w.runs_in(link.from).is_some());
+                                sites.push((link.from, link.to, owner.map(str::to_string)));
+                            }
+                        }
+                        add(
+                            status,
+                            identity(begin, target, owner),
+                            format!(
+                                "{}{why} {} {}: {steps}",
+                                w.label(begin),
+                                if status == Status::Unproven {
+                                    "may reach"
+                                } else {
+                                    "reaches"
+                                },
+                                w.label(target),
+                            ),
+                            path.iter()
+                                .filter_map(|&l| w.links[l].cites.first().cloned())
+                                .collect(),
+                            sites,
+                        );
+                    }
                 }
             } else {
-                for c in &calls {
+                for c in calls.iter() {
                     let Some(status) = start(c.from) else {
                         continue;
                     };
@@ -1089,21 +1174,24 @@ pub fn evaluate(
                     } else {
                         format!(", which reaches {}", w.label(hit))
                     };
-                    let mut cites = c.cites.clone();
-                    if hit != c.to {
-                        cites.push((hit.0, w.node(hit).cite.clone()));
+                    for owner in owners(c.from) {
+                        let mut cites = c.cites.clone();
+                        if hit != c.to {
+                            cites.push((hit.0, w.node(hit).cite.clone()));
+                        }
+                        add(
+                            status,
+                            identity(c.from, c.to, owner),
+                            format!(
+                                "{}{} calls {}{via}",
+                                w.label(c.from),
+                                outside(owner, status),
+                                w.label(c.to)
+                            ),
+                            cites,
+                            vec![(c.from, c.to, owner.map(str::to_string))],
+                        );
                     }
-                    add(
-                        status,
-                        format!("{}->{}", key(w, c.from), key(w, c.to)),
-                        format!(
-                            "{}{} calls {}{via}",
-                            w.label(c.from),
-                            outside(c.from, status),
-                            w.label(c.to)
-                        ),
-                        cites,
-                    );
                 }
             }
             // Declared allowances, for a rule between services.
@@ -1121,6 +1209,7 @@ pub fn evaluate(
                                 format!("allows:{}:{a}->{b}", repo.name),
                                 format!("the ACL in {} lets {a} call {b}", repo.name),
                                 vec![(r, e.cite.clone())],
+                                Vec::new(),
                             );
                         }
                     }
@@ -1128,94 +1217,90 @@ pub fn evaluate(
             }
             // Nodes a call to which reaches the target, and their services, for unresolved sites:
             // `reaching` on links that prove the flow, `may_reach` through imports too.
-            let reaching = reaching_nodes(w, &to.nodes, allowed, flows, false);
-            let may_reach = if flows {
-                reaching_nodes(w, &to.nodes, allowed, flows, true)
-            } else {
-                reaching.clone()
-            };
-            let services = |set: &BTreeSet<R>| -> BTreeSet<String> {
-                set.iter()
-                    .filter_map(|&n| w.node(n).service.clone())
-                    .collect()
-            };
-            let (reaching_services, may_reach_services) =
-                (services(&reaching), services(&may_reach));
-            for (&(r, i), uid) in unresolved {
-                let u = &w.repos[r].g.unresolved[i];
-                if !(u.rule.starts_with("invoke.") || u.rule == "http.client") {
-                    continue;
-                }
-                let caller = site_caller(w, r, i);
-                // A `service:` selector names all of its service, whatever the other selectors.
-                let in_from = from.files.contains(&(r, u.cite.file.clone()))
-                    || caller.as_ref().is_some_and(|c| from.names_service(r, c));
-                // Whether the caller may not make the call: Some(true) known so, Some(false)
-                // known not, None unknown. Code outside any service runs in a service that
-                // imports it: one `from` names in its repository, or for `only` any.
-                let mut caller_barred = match (in_from, &caller) {
-                    (true, _) => Some(!only),
-                    (false, Some(_)) => Some(only),
-                    (false, None) if only || from.services.contains_key(&r) => None,
-                    (false, None) => Some(false),
+            if !sites.is_empty() {
+                let reaching = reaching_nodes(&backward, &to.nodes, allowed, flows, false);
+                let imported = (flows && *has_imports)
+                    .then(|| reaching_nodes(&backward, &to.nodes, allowed, true, true));
+                let may_reach = imported.as_ref().unwrap_or(&reaching);
+                let services = |set: &BTreeSet<R>| -> BTreeSet<String> {
+                    set.iter()
+                        .filter_map(|&n| w.node(n).service.clone())
+                        .collect()
                 };
-                let via = upstream.get(&(r, u.cite.file.as_str()));
-                if via.is_some() {
-                    caller_barred = Some(true);
-                }
-                // Whether the callee reaches the target: when the rules know the routes the
-                // site may reach, whether one of them does (and whether all do), a service of
-                // no known route standing for its routes when the callee is unknown; else
-                // whether its service holds such a node. A node that reaches it only through an
-                // import may reach it, but does not prove the call.
-                let by_service = u.callee.as_ref().map(|b| may_reach_services.contains(b));
-                let (callee_hits, all_hit) = match site_candidates(w, &routers, r, i) {
-                    Some((routes, complete)) => {
-                        let mut hit: Vec<bool> =
-                            routes.iter().map(|n| may_reach.contains(n)).collect();
-                        let mut sure: Vec<bool> =
-                            routes.iter().map(|n| reaching.contains(n)).collect();
-                        if complete && u.callee.is_none() {
-                            hit.extend(routeless.iter().map(|&s| may_reach_services.contains(s)));
-                            sure.extend(routeless.iter().map(|&s| reaching_services.contains(s)));
-                        }
-                        let any = hit.contains(&true);
-                        let all = sure.contains(&true) && !sure.contains(&false);
-                        match (complete, any) {
-                            (true, _) => (Some(any), all),
-                            (false, true) => (Some(true), false),
-                            (false, false) => (by_service, false),
-                        }
+                let reaching_services = services(&reaching);
+                let imported_services = imported.as_ref().map(services);
+                let may_reach_services = imported_services.as_ref().unwrap_or(&reaching_services);
+                for &(r, u, uid, ref caller, ref candidates) in sites.iter() {
+                    // A `service:` selector names all of its service, whatever the other selectors.
+                    let in_from = from.files.contains(&(r, u.cite.file.clone()))
+                        || caller.as_ref().is_some_and(|c| from.names_service(r, c));
+                    // Whether the caller may not make the call: Some(true) known so, Some(false)
+                    // known not, None unknown. Code outside any service runs in a service that
+                    // imports it: one `from` names in its repository, or for `only` any.
+                    let mut caller_barred = match (in_from, caller) {
+                        (true, _) => Some(!only),
+                        (false, Some(_)) => Some(only),
+                        (false, None) if only || from.services.contains_key(&r) => None,
+                        (false, None) => Some(false),
+                    };
+                    let via = upstream.get(&(r, u.cite.file.as_str()));
+                    if via.is_some() {
+                        caller_barred = Some(true);
                     }
-                    None => (by_service, false),
-                };
-                if caller_barred == Some(false) || callee_hits == Some(false) {
-                    continue;
+                    // Whether the callee reaches the target: when the rules know the routes the
+                    // site may reach, whether one of them does (and whether all do), a service of
+                    // no known route standing for its routes when the callee is unknown; else
+                    // whether its service holds such a node. A node that reaches it only through an
+                    // import may reach it, but does not prove the call.
+                    let by_service = u.callee.as_ref().map(|b| may_reach_services.contains(b));
+                    let (callee_hits, all_hit) = match candidates {
+                        Some((routes, complete)) => {
+                            let complete = *complete;
+                            let mut any = routes.iter().any(|n| may_reach.contains(n));
+                            let mut all = complete && routes.iter().all(|n| reaching.contains(n));
+                            if complete && u.callee.is_none() {
+                                any |= routeless.iter().any(|&s| may_reach_services.contains(s));
+                                all &= routeless.iter().all(|&s| reaching_services.contains(s));
+                            }
+                            // With no candidates there is no proven violation.
+                            let all = any && all;
+                            match (complete, any) {
+                                (true, _) => (Some(any), all),
+                                (false, true) => (Some(true), false),
+                                (false, false) => (by_service, false),
+                            }
+                        }
+                        None => (by_service, false),
+                    };
+                    if caller_barred == Some(false) || callee_hits == Some(false) {
+                        continue;
+                    }
+                    if caller_barred.is_none() && callee_hits.is_none() {
+                        continue;
+                    }
+                    let proven = caller_barred == Some(true)
+                        && (in_from || via != Some(&Status::Unproven))
+                        && (all_hit || u.callee.as_ref().is_some_and(|b| to.names_service(r, b)));
+                    let status = if proven {
+                        Status::Violation
+                    } else {
+                        Status::Unproven
+                    };
+                    let who = caller.as_deref().unwrap_or("code outside any service");
+                    let whom = u.callee.as_deref().unwrap_or("an unknown callee");
+                    add(
+                        status,
+                        uid.clone(),
+                        format!(
+                            "an unresolved call site of {who} to {whom} {} the target ({}: {})",
+                            if proven { "reaches" } else { "may reach" },
+                            u.rule,
+                            u.reason
+                        ),
+                        vec![(r, u.cite.clone())],
+                        Vec::new(),
+                    );
                 }
-                if caller_barred.is_none() && callee_hits.is_none() {
-                    continue;
-                }
-                let proven = caller_barred == Some(true)
-                    && (in_from || via != Some(&Status::Unproven))
-                    && (all_hit || u.callee.as_ref().is_some_and(|b| to.names_service(r, b)));
-                let status = if proven {
-                    Status::Violation
-                } else {
-                    Status::Unproven
-                };
-                let who = caller.as_deref().unwrap_or("code outside any service");
-                let whom = u.callee.as_deref().unwrap_or("an unknown callee");
-                add(
-                    status,
-                    uid.clone(),
-                    format!(
-                        "an unresolved call site of {who} to {whom} {} the target ({}: {})",
-                        if proven { "reaches" } else { "may reach" },
-                        u.rule,
-                        u.reason
-                    ),
-                    vec![(r, u.cite.clone())],
-                );
             }
         }
         out.extend(found.into_values());
@@ -1391,17 +1476,13 @@ pub(crate) fn routed_services(
 /// its own, and does not pass through a node of `allowed` that is not a target.
 fn chains<'a>(
     w: &'a World,
+    adj: &BTreeMap<R, Vec<usize>>,
     start: &dyn Fn(R) -> Option<Status>,
     targets: &BTreeSet<R>,
     allowed: Option<&BTreeSet<R>>,
-    upstream: &mut BTreeMap<(usize, &'a str), Status>,
+    mut upstream: Option<&mut BTreeMap<(usize, &'a str), Status>>,
+    has_imports: bool,
 ) -> Vec<(R, R, Vec<usize>, Status, bool)> {
-    let mut adj: BTreeMap<R, Vec<usize>> = BTreeMap::new();
-    for (i, l) in w.links.iter().enumerate() {
-        if l.kind != "same-contract" {
-            adj.entry(l.from).or_default().push(i);
-        }
-    }
     let callers: BTreeMap<R, Status> = w
         .links
         .iter()
@@ -1414,6 +1495,9 @@ fn chains<'a>(
     for (&s, &status) in &callers {
         let mut proven = BTreeSet::new();
         for imports in [false, true] {
+            if imports && !has_imports {
+                break;
+            }
             let mut parent: BTreeMap<R, usize> = BTreeMap::new();
             let mut q = VecDeque::from([s]);
             let mut seen = BTreeSet::from([s]);
@@ -1458,6 +1542,7 @@ fn chains<'a>(
                         // forbidden start reaches, including routes exposed by a gateway.
                         // For `only`, allowed callers stop the flow at their own calls.
                         if allowed.is_none()
+                            && let Some(upstream) = upstream.as_deref_mut()
                             && matches!(w.node(y).kind.as_str(), "route" | "module")
                         {
                             let key = (y.0, w.node(y).cite.file.as_str());
@@ -1481,29 +1566,20 @@ fn chains<'a>(
 /// `imports`. As in [`chains`], a flow does not pass through the calls and imports of a node of
 /// `allowed` that is not a target; the links a call looks through still carry it.
 fn reaching_nodes(
-    w: &World,
+    back: &BTreeMap<R, Vec<(&Link, bool)>>,
     targets: &BTreeSet<R>,
     allowed: Option<&BTreeSet<R>>,
     flows: bool,
     imports: bool,
 ) -> BTreeSet<R> {
-    // Each link back to its source, with whether a call looks through it.
-    let mut back: BTreeMap<R, Vec<(R, bool)>> = BTreeMap::new();
-    for l in &w.links {
-        let through = looks_through(w, l);
-        let followed = if flows {
-            l.kind != "same-contract" && (imports || l.kind != "imports")
-        } else {
-            through
-        };
-        if followed {
-            back.entry(l.to).or_default().push((l.from, through));
-        }
-    }
     let mut seen: BTreeSet<R> = targets.clone();
     let mut q: VecDeque<R> = targets.iter().copied().collect();
     while let Some(x) = q.pop_front() {
-        for &(y, through) in back.get(&x).into_iter().flatten() {
+        for &(link, through) in back.get(&x).into_iter().flatten() {
+            if (!flows && !through) || (!imports && link.kind == "imports") {
+                continue;
+            }
+            let y = link.from;
             if !through && allowed.is_some_and(|a| a.contains(&y)) && !targets.contains(&y) {
                 continue;
             }
@@ -1516,10 +1592,10 @@ fn reaching_nodes(
 }
 
 /// A cycle's member services, one citation per step and the steps as text.
-type Cycle = (Vec<String>, Vec<(usize, Cite)>, Vec<String>);
+type Cycle = (Vec<String>, Vec<(usize, Cite)>, Vec<String>, Vec<CallSite>);
 
 /// A step between two services: its first citation and how the one reaches the other.
-type Step = ((usize, Cite), &'static str);
+type Step = ((usize, Cite), &'static str, Option<CallSite>);
 
 /// Cycles between the services of `scope`: each strongly connected set of two or more services,
 /// joined by logical calls, unresolved sites with a known caller and callee, and ACL allowances.
@@ -1545,20 +1621,34 @@ fn cycles(
         }
     }
     let mut steps: BTreeMap<(usize, usize), Step> = BTreeMap::new();
-    let mut step = |a: (usize, &str), b: (usize, &str), cite: (usize, &Cite), how: &'static str| {
+    let mut step = |a: (usize, &str),
+                    b: (usize, &str),
+                    cite: (usize, &Cite),
+                    how: &'static str,
+                    call: Option<&Call>| {
         if let (Some(&x), Some(&y)) = (ids.get(&a), ids.get(&b))
             && x != y
         {
-            steps
-                .entry((x, y))
-                .or_insert_with(|| ((cite.0, cite.1.clone()), how));
+            steps.entry((x, y)).or_insert_with(|| {
+                let site = call.map(|c| {
+                    let owner = w.runs_in(c.from).map(|_| a.1.to_string());
+                    (c.from, c.to, owner)
+                });
+                ((cite.0, cite.1.clone()), how, site)
+            });
         }
     };
     for c in calls {
         for a in w.callers_of(c.from) {
             for &n in &c.reached {
                 if let (Some(cite), Some(b)) = (c.cites.first(), &w.node(n).service) {
-                    step((c.from.0, &a), (n.0, b), (cite.0, &cite.1), "calls");
+                    step(
+                        (c.from.0, &a),
+                        (n.0, b),
+                        (cite.0, &cite.1),
+                        "calls",
+                        Some(c),
+                    );
                 }
             }
         }
@@ -1568,32 +1658,33 @@ fn cycles(
         if (u.rule.starts_with("invoke.") || u.rule == "http.client")
             && let (Some(a), Some(b)) = (site_caller(w, r, i), &u.callee)
         {
-            step((r, &a), (r, b), (r, &u.cite), "may call");
+            step((r, &a), (r, b), (r, &u.cite), "may call", None);
         }
     }
     for (r, repo) in w.repos.iter().enumerate() {
         let g = &repo.g;
         for e in g.edges.iter().filter(|e| e.kind == "allows") {
             if let (Some(a), Some(b)) = (&g.nodes[e.src].service, &g.nodes[e.dst].service) {
-                step((r, a), (r, b), (r, &e.cite), "is allowed to call");
+                step((r, a), (r, b), (r, &e.cite), "is allowed to call", None);
             }
         }
     }
     let component = components(names.len(), steps.keys().copied());
     let mut groups: BTreeMap<usize, Cycle> = BTreeMap::new();
-    for ((a, b), (cite, how)) in steps {
+    for ((a, b), (cite, how, site)) in steps {
         if component[a] == component[b] {
-            let (_, cites, text) = groups.entry(component[a]).or_default();
+            let (_, cites, text, sites) = groups.entry(component[a]).or_default();
+            sites.extend(site);
             cites.push(cite);
             text.push(format!("{} {how} {}", names[a], names[b]));
         }
     }
     for (name, id) in names.into_iter().zip(component) {
-        if let Some((members, _, _)) = groups.get_mut(&id) {
+        if let Some((members, _, _, _)) = groups.get_mut(&id) {
             members.push(name);
         }
     }
-    for (members, _, _) in groups.values_mut() {
+    for (members, _, _, _) in groups.values_mut() {
         members.sort_unstable();
     }
     groups.into_values().collect()

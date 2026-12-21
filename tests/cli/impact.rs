@@ -252,3 +252,134 @@ fn directory_impact_keeps_base_mappings_and_cites_the_changed_document() {
         json!(["TM-01", "TM-02"])
     );
 }
+
+fn strict(repo: &Path, base: &str, head: &str, code: i32) -> Value {
+    let output = run_code(
+        plain(&[
+            "impact",
+            "--repo",
+            repo.to_str().unwrap(),
+            "--base",
+            base,
+            "--head",
+            head,
+            "--threat-model",
+            MODEL,
+            "--strict",
+            "--json",
+        ]),
+        code,
+    );
+    serde_json::from_slice(&output.stdout).unwrap()
+}
+
+#[test]
+fn strict_impact_distinguishes_unchanged_review_and_incomplete_scans() {
+    let tmp = TempDir::new("impact-strict");
+    let repo = tmp.path("shop");
+    init(
+        &repo,
+        &format!(
+            "{CONVENTIONS}\n[[guards]]\nname = \"auth\"\nmiddleware = [\"services/*/middleware/session.ts\"]\n"
+        ),
+    );
+    let file = "services/store/middleware/session.ts";
+    service(&repo, "store");
+    write(&repo, "services/store/routes/home.get.ts", HANDLER);
+    write(
+        &repo,
+        file,
+        "export default function session() { return true }\n",
+    );
+    write(&repo, MODEL, "### AC-1 Access\nCode: `lib/**`\n");
+    write(
+        &repo,
+        ".threatmap-checks.toml",
+        r#"[[rules]]
+id = "entry"
+kind = "guarded"
+scope = ["service:store & path:/**"]
+guard = ["auth"]
+"#,
+    );
+    let base = commit_all(&repo, "covered");
+    write(&repo, "README", "unmapped documentation");
+    let docs = commit_all(&repo, "docs");
+    let clear = strict(&repo, &base, &docs, 0);
+    assert_eq!(clear["gate"]["verdict"], "pass", "{clear}");
+    assert_eq!(clear["checks"]["findings"], 0);
+    assert!(
+        clear["diff"]["coverage"]["head"][0]["coverage"]["read"]
+            .as_u64()
+            .unwrap()
+            > 0
+    );
+    write(&repo, "lib/session.ts", "export const ttl = 60");
+    let mapping = commit_all(&repo, "edit mapped file");
+    let touched = strict(&repo, &docs, &mapping, 1);
+    assert_eq!(touched["state"], "boundary-touched");
+    assert_eq!(touched["gate"]["verdict"], "review");
+    write(
+        &repo,
+        file,
+        "export default function session() { return false }\n",
+    );
+    let guard = commit_all(&repo, "change middleware only");
+    let review = strict(&repo, &mapping, &guard, 1);
+    assert_eq!(review["gate"]["verdict"], "review", "{review}");
+    assert_eq!(review["diff"]["guards"][0]["change"], "changed");
+    assert_eq!(review["newFindings"], 0);
+    let padding = " ".repeat(450_001);
+    write(&repo, file, &format!("{padding}export default () => true"));
+    let large = commit_all(&repo, "large middleware");
+    write(&repo, file, &format!("{padding}export default () => false"));
+    let changed = commit_all(&repo, "change large middleware");
+    let failed = strict(&repo, &large, &changed, 1);
+    assert_eq!(failed["gate"]["verdict"], "fail", "{failed}");
+    for side in ["base", "head"] {
+        assert!(failed["diff"]["coverage"][side][0]["coverage"]["skipped"][file].is_string());
+    }
+    assert_eq!(failed["diff"]["guards"][0]["change"], "changed");
+    write(
+        &repo,
+        file,
+        "export default function session() { return false }\n",
+    );
+    write(&repo, "lib/broken.ts", "export const x = (;\n");
+    write(&repo, "lib/package.json", "{");
+    write(&repo, "deploy.yaml", "kind: HTTPRoute\nspec: [");
+    std::fs::write(repo.join("lib/binary.ts"), [255, 254, 0]).unwrap();
+    let invalid = commit_all(&repo, "unreadable inputs");
+    let failed = strict(&repo, &guard, &invalid, 1);
+    assert_eq!(failed["gate"]["verdict"], "fail", "{failed}");
+    let missed = &failed["diff"]["coverage"]["head"][0]["coverage"]["skipped"];
+    for path in [
+        "lib/broken.ts",
+        "lib/package.json",
+        "deploy.yaml",
+        "lib/binary.ts",
+    ] {
+        assert!(missed[path].is_string(), "{missed}");
+    }
+}
+
+#[test]
+fn strict_impact_requires_a_target_model_rules_and_a_nonempty_graph() {
+    let tmp = TempDir::new("impact-strict-unknown");
+    let repo = tmp.path("shop");
+    init(&repo, CONVENTIONS);
+    let base = commit_all(&repo, "no policy");
+    write(&repo, MODEL, "### AC-1 Access\nCode: `lib/**`\n");
+    let head = commit_all(&repo, "model only in PR");
+    let failed = strict(&repo, &base, &head, 1);
+    assert_eq!(failed["state"], "unknown");
+    assert_eq!(failed["gate"]["verdict"], "fail");
+    let reasons = failed["gate"]["reasons"].as_array().unwrap();
+    assert!(reasons.contains(&json!("target model unavailable")));
+    assert!(reasons.contains(&json!("no required rules")));
+    assert!(
+        reasons
+            .iter()
+            .any(|r| r.as_str().unwrap().contains("no interface graph"))
+    );
+}

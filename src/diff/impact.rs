@@ -1,5 +1,5 @@
 //! Map a PR's interface changes and paths to the target branch's threat model.
-//! An affected section calls for review. Only failing findings affect the exit code.
+//! An affected section calls for review. Strict mode enforces that review in CI.
 use super::{Diff, Group};
 use crate::checkout::git_bytes;
 use crate::conventions::glob;
@@ -13,12 +13,15 @@ use std::process::ExitCode;
 const SPEC: Spec = Spec {
     usage: "usage: threatmap impact --repo [<name>=]<checkout> --base <target> [--head HEAD]
                         [--threat-model <path>] [--conventions <file>] [--checks <file>]
-                        [--db|--graph [<name>=]<value> ...] [--json] [--fail-on-new]
+                        [--db|--graph [<name>=]<value> ...] [--json] [--fail-on-new] [--strict]
   Compare the merge base to head. Read the repository-relative Markdown model from
   the target revision (default docs/threat-model). Map Code: and optional Tests:
   lists of backtick-quoted path globs. Changed rule findings also match IDs by ref.
   Prints review evidence. --json includes every affected section and a bounded
-  evidence list for a PR reviewer. --fail-on-new uses the same exit codes as diff.",
+  evidence list for a PR reviewer. --fail-on-new uses the same exit codes as diff.
+  --strict exits 1 for any boundary or model change, unavailable mapping, incomplete
+  inputs, missing required policy, failing check or stale/loose acceptance. With
+  --json it includes the complete interface diff and a gate verdict.",
     options: &[
         "repo",
         "base",
@@ -29,7 +32,7 @@ const SPEC: Spec = Spec {
         "db",
         "graph",
     ],
-    switches: &["json", "fail-on-new"],
+    switches: &["json", "fail-on-new", "strict"],
     positional: 0,
 };
 
@@ -66,15 +69,90 @@ pub(super) struct Report {
     sections: Vec<Section>,
     changes: BTreeMap<&'static str, usize>,
     new_findings: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    gate: Option<Gate>,
+}
+
+#[derive(Serialize)]
+struct Gate {
+    verdict: &'static str,
+    reasons: Vec<String>,
 }
 
 impl Report {
+    pub(super) fn enforce(
+        &mut self,
+        d: &Diff,
+        checks: &crate::checks::Checks,
+        head: &crate::flows::Report,
+    ) -> bool {
+        let mut reasons = Vec::new();
+        if self.state == "unknown" {
+            reasons.push("target model unavailable".into());
+        }
+        if !checks
+            .rules
+            .iter()
+            .any(|r| r.enforce == crate::checks::Enforce::Required)
+        {
+            reasons.push("no required rules".into());
+        }
+        for (side, repos) in [("base", &d.base.repos[..1]), ("head", &d.head.repos[..])] {
+            for repo in repos {
+                let g = &repo.g;
+                if g.coverage.read == 0 || !g.nodes.iter().any(|n| n.kind != "guard") {
+                    reasons.push(format!(
+                        "{} at {side} has no interface graph to check",
+                        repo.name
+                    ));
+                }
+                if !g.coverage.skipped.is_empty() {
+                    reasons.push(format!(
+                        "{} at {side} skipped {} inputs",
+                        repo.name,
+                        g.coverage.skipped.len()
+                    ));
+                }
+            }
+        }
+        let failing = head.failing();
+        if failing > 0 {
+            reasons.push(format!("{failing} failing checks at head"));
+        }
+        if head
+            .unheld
+            .iter()
+            .any(|(a, _)| !a.id.starts_with(crate::flows::HIDDEN))
+        {
+            reasons.push("stale or loose accept entries".into());
+        }
+        if self.new_findings > 0 {
+            reasons.push(format!("{} new failing findings", self.new_findings));
+        }
+        let verdict = if !reasons.is_empty() {
+            "fail"
+        } else if self.state != "none" {
+            reasons.push(self.state.to_owned());
+            "review"
+        } else {
+            "pass"
+        };
+        self.gate = Some(Gate { verdict, reasons });
+        verdict != "pass"
+    }
+
     pub(super) fn print(&self) {
         println!(
             "{} ({}) {}..{}",
             self.repo, self.state, self.merge_base, self.head
         );
         println!("Model {} at {}", self.threat_model, self.base);
+        if let Some(gate) = &self.gate {
+            println!("Gate {}", gate.verdict);
+            for why in &gate.reasons {
+                println!("- {why}");
+            }
+        }
         for line in &self.evidence {
             println!("- {line}");
         }
@@ -296,5 +374,6 @@ pub(super) fn report(
         sections,
         changes,
         new_findings,
+        gate: None,
     })
 }

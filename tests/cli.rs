@@ -949,6 +949,52 @@ fn lexical_evaluation_does_not_rank_unmatched_files() {
 
 #[test]
 #[cfg_attr(not(feature = "full"), ignore = "needs the full build")]
+fn authored_queries_count_unindexed_answers_as_misses() {
+    let tmp = TempDir::new("authored-coverage");
+    let repo = tmp.path("shop");
+    write(&repo, "src/invoice.ts", "export const invoice = 1\n");
+    write(&repo, "tests/invoice.ts", "check(invoice)\n");
+    git(&repo, &["init", "-q", "-b", "main"]);
+    commit_all(&repo, "invoices");
+    let repo = repo.to_str().unwrap();
+    let dir = tmp.0.to_str().unwrap();
+    run(plain(&["corpus", "--repo", repo, "--out", dir]));
+    let questions = tmp.path("questions.jsonl");
+    let queries = tmp.path("queries.jsonl");
+    std::fs::write(
+        &questions,
+        r#"{"id":"both","category":"specific","question":"invoice","relevant_files":["src/invoice.ts","tests/invoice.ts"]}
+{"id":"absent","category":"specific","question":"invoice","relevant_files":["tests/invoice.ts"]}"#,
+    )
+    .unwrap();
+    run(plain(&[
+        "queries",
+        "--repo",
+        repo,
+        "--corpus",
+        dir,
+        "--questions",
+        questions.to_str().unwrap(),
+        "--out",
+        queries.to_str().unwrap(),
+    ]));
+    let report = run(plain(&[
+        "eval",
+        "--corpus",
+        dir,
+        "--runs",
+        dir,
+        "--queries",
+        queries.to_str().unwrap(),
+    ]));
+    let report = String::from_utf8(report.stdout).unwrap();
+    // Recall is half for the first question and zero for the second.
+    assert!(report.contains("| bm25/raw | 0.250 |"), "{report}");
+    assert!(report.contains("1 of 3 file labels"), "{report}");
+}
+
+#[test]
+#[cfg_attr(not(feature = "full"), ignore = "needs the full build")]
 fn embed_resumes_only_batches_with_the_same_input() {
     let tmp = TempDir::new("embed-resume");
     let stub = Stub::start();

@@ -48,7 +48,7 @@ A module leaks the function (making its own importers candidates) when it re-exp
 
 A module pinned only because it loads a module uncertainly and calls `m.send(...)` directly remains pinned without leaking to its importers. Test and fixture files follow the same rules. Unparsed files, syntax-error modules mentioning the function, modules with escaped identifiers, and pinned modules containing a loader always leak.
 
-For evidence alone, Threatmap also parses test and fixture paths, oversized files, and `.tsx`, `.jsx`, `.cts`, and `.cjs` files, leaving the interface graph unchanged. Declaration files (`.d.ts`) are skipped. Searching unparsed files runs `git grep` with color and path quoting disabled and NUL-separated output, failing on malformed lines.
+For evidence alone, Threatmap also parses test and fixture paths, oversized files, and `.tsx`, `.jsx`, `.cts`, and `.cjs` files, leaving the interface graph unchanged. Declaration files (`.d.ts`) are skipped. When unparsed scripts remain, selectors share a `git grep` search for their names and module paths. Newly discovered module names can require additional searches. Each selector still records only its own matches. A fully parsed tree needs no caller search through Git.
 
 ## Argument shapes and hashing
 

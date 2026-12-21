@@ -100,4 +100,4 @@ Pass `from`, `to`, both, or `check: true`.
 
 - In link mode (`check: false`), the tool returns structured JSON matching `threatmap flows --json`. It truncates `links` to `limit` and sets `total_links` to the full count.
 - In check mode (`check: true`), the tool returns structured JSON matching `threatmap flows --check --json`. It truncates each section's `items` and `accepted` arrays to `limit` while keeping full section counts.
-- If a workspace's snapshot lacks a graph built with the current extraction rules, Threatmap omits that workspace and records the reason under `notes`. The call fails only when no workspace has a readable graph.
+- Link queries list unavailable workspaces under `notes` and fail if no graph is readable. Checks require a current graph and readable policy for every configured workspace. A missing workspace fails the call.
