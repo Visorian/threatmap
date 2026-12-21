@@ -221,7 +221,7 @@ impl Diff<'_> {
                 n.method.clone(),
                 n.path.clone(),
                 n.service.clone(),
-                (kind == "operation").then(|| n.detail.clone()),
+                (kind == "operation").then(|| (n.name.clone(), n.detail.clone())),
             )
         };
         let (removed, added, both) = matched(of(self.base), of(self.head));
@@ -274,11 +274,16 @@ impl Diff<'_> {
                     routes: None,
                     change,
                     what: format!(
-                        "{} {} → {} ({})",
+                        "{} {} → {} ({}){}",
                         l.kind,
                         self.label(w, l.from),
                         self.label(w, l.to),
-                        l.rule
+                        l.rule,
+                        if l.kind == "exposes" {
+                            format!(" {}", l.detail)
+                        } else {
+                            String::new()
+                        }
                     ),
                     side,
                     cites: l.cites.clone(),
@@ -561,24 +566,31 @@ fn describe_entry(kind: &str, (a, b, _): &EntryKey, detail: &str) -> String {
     }
 }
 
-/// The links of [`Diff::links`] keyed by kind, rule, both ends and the file of the first
-/// citation.
-fn own_links(w: &World) -> Vec<(String, &Link)> {
+/// Match exposure constraints too, independent of the order of gateway entries.
+type LinkKey = [String; 6];
+
+fn own_links(w: &World) -> Vec<(LinkKey, &Link)> {
     let key = |n: R| format!("{}:{}", w.repos[n.0].name, w.node(n).key);
     w.links
         .iter()
+        .chain(&w.ownership)
         .filter(|l| (l.from.0 == 0 || l.to.0 == 0) && l.kind != "same-contract")
         .filter(|l| !l.kind.starts_with("same-") || key(l.from) < key(l.to))
         .map(|l| {
             let file = l.cites.first().map(|(_, c)| c.file.clone());
             let k = [
-                &l.kind,
-                &l.rule,
-                &key(l.from),
-                &key(l.to),
-                &file.unwrap_or_default(),
+                l.kind.clone(),
+                l.rule.clone(),
+                key(l.from),
+                key(l.to),
+                file.unwrap_or_default(),
+                if l.kind == "exposes" {
+                    l.detail.clone()
+                } else {
+                    String::new()
+                },
             ];
-            (k.map(String::as_str).join("\u{1f}"), l)
+            (k, l)
         })
         .collect()
 }
@@ -876,15 +888,14 @@ fn hidden(
         item
     };
     let d = Diff { base: hb, head: h };
-    fn keyed(w: &World) -> Vec<(String, (String, &Link))> {
+    fn keyed(w: &World) -> Vec<(LinkKey, (LinkKey, &Link))> {
         own_links(w)
             .into_iter()
             .map(|(k, l)| (k.clone(), (k, l)))
             .collect()
     }
     let (gone, _, _) = matched(keyed(hb), keyed(h));
-    for (k, l) in gone {
-        let parts: Vec<&str> = k.split('\u{1f}').collect();
+    for (parts, l) in gone {
         let id = format!(
             "{HIDDEN}{}:{}:{}->{}@{}",
             parts[0], parts[1], parts[2], parts[3], parts[4]
@@ -1089,6 +1100,7 @@ fn to_json(d: &Diff, groups: &[Group], new: &[(&str, usize)], checks: &[String])
         "head": h.revision,
         "joined": d.head.repos[1..].iter().map(|r| json!({"name": r.name, "revision": r.revision})).collect::<Vec<_>>(),
         "checks": checks,
+        "coverage": {"base": d.base.repos_json(), "head": d.head.repos_json()},
         "new_findings": new.iter().map(|(_, n)| n).sum::<usize>(),
     });
     for g in groups {
@@ -1295,12 +1307,12 @@ fn compare(a: &Args, model: Option<&str>) -> Result<ExitCode> {
         }
     }
     // Accept entries that held as many findings as their count at base and do not at head.
-    let unheld_before: BTreeSet<(&str, usize)> =
+    let unheld_before: BTreeMap<&str, usize> =
         rb.unheld.iter().map(|(a, n)| (a.id.as_str(), *n)).collect();
     for (a, n) in rh
         .unheld
         .iter()
-        .filter(|(a, n)| !unheld_before.contains(&(a.id.as_str(), *n)) && !a.id.starts_with(HIDDEN))
+        .filter(|(a, n)| unheld_before.get(a.id.as_str()) != Some(n) && !a.id.starts_with(HIDDEN))
     {
         let what = if *n == 0 {
             format!(
@@ -1459,8 +1471,9 @@ fn compare(a: &Args, model: Option<&str>) -> Result<ExitCode> {
             .count(),
     ));
     new.retain(|(_, n)| *n > 0);
+    let mut fail = a.switch("fail-on-new") && !new.is_empty();
     if let Some(path) = model {
-        let report = impact::report(
+        let mut report = impact::report(
             checkout,
             path,
             &target,
@@ -1468,8 +1481,15 @@ fn compare(a: &Args, model: Option<&str>) -> Result<ExitCode> {
             &groups,
             new.iter().map(|(_, n)| n).sum(),
         )?;
+        let strict = a.switch("strict");
+        fail |= strict && report.enforce(&d, &checks, &rh);
         if a.switch("json") {
-            println!("{}", serde_json::to_string(&report)?);
+            let mut output = serde_json::to_value(&report)?;
+            if strict {
+                output["diff"] = to_json(&d, &groups, &new, &checks.origins);
+                output["checks"] = head.report_json(&rh, false);
+            }
+            println!("{}", serde_json::to_string(&output)?);
         } else {
             report.print();
         }
@@ -1484,7 +1504,7 @@ fn compare(a: &Args, model: Option<&str>) -> Result<ExitCode> {
             truncate(markdown(&d, &groups, &new, &checks.origins), max_chars)
         );
     }
-    Ok(if a.switch("fail-on-new") && !new.is_empty() {
+    Ok(if fail {
         ExitCode::from(1)
     } else {
         ExitCode::SUCCESS

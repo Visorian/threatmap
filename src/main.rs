@@ -54,12 +54,13 @@ const USAGE: &str = "usage:
   threatmap init --repo <checkout> [--out <directory>]
   threatmap model [--threat-model <path>] [--sync] [--repo <checkout>] [--checks <file>] [--json]
   threatmap diagram --repo [<name>=]<checkout> [--base <rev>] [--head HEAD] [--threat-model <path>] --out <directory|file.svg|file.html> [--canvas <canvas.js>]
-  threatmap impact --repo [<name>=]<checkout> --base <target> [--head HEAD] [--threat-model <path>] [--json]
+  threatmap impact --repo [<name>=]<checkout> --base <target> [--head HEAD] [--threat-model <path>] [--json] [--fail-on-new] [--strict]
   threatmap evidence --repo [<name>=]<checkout>[@<rev>] ... [--checks <file>] [--accept <id>]   (digests of accept entries' evidence)
   threatmap <corpus|queries|embed|eval> --flag value ...   (benchmark harness)
 Run `threatmap <command> --help` for a command's options.
 Exit status: 0 on success, 2 on any error. `flows --check` exits 1 for failing findings.
 With --fail-on-new, `diff` and `impact` exit 1 for new failing findings.
+Use `impact --strict` to require complete inputs, clean checks and an unchanged boundary.
 `evidence` exits 1 when a selector names nothing. `model` exits 1 for review gaps.";
 
 /// What `--help` adds in a build without the `full` feature.

@@ -480,3 +480,73 @@ fn a_conventions_edit_that_stops_reading_an_allow_list_hides_its_entries() {
         "{d}"
     );
 }
+
+#[test]
+fn diff_reports_a_renamed_openapi_operation_at_the_same_method_and_path() {
+    let tmp = TempDir::new("diff-openapi-name");
+    let repo = tmp.path("shop");
+    init(&repo, CONVENTIONS);
+    let version = |id: &str| {
+        write(
+            &repo,
+            "openapi.yaml",
+            &format!("openapi: 3.0.0\npaths:\n  /orders:\n    get:\n      operationId: {id}\n"),
+        );
+        commit_all(&repo, id)
+    };
+    let (_, d) = diff(&repo, &version("listOrders"), &version("listPublicOrders"));
+    let ops = group(&d, "operations");
+    assert_eq!(ops.len(), 1, "{d}");
+    assert_eq!(ops[0].0, "changed");
+    assert!(ops[0].1.contains("listOrders") && ops[0].1.contains("listPublicOrders"));
+}
+
+#[test]
+fn new_sites_beyond_an_accepted_count_fail_once_per_extra_site() {
+    use super::checks::{listed, report};
+    let tmp = TempDir::new("diff-accept-count");
+    let repo = tmp.path("shop");
+    init(&repo, CONVENTIONS);
+    service(&repo, "plaza");
+    let calls = |n: usize| {
+        write(
+            &repo,
+            "services/plaza/routes/test-site.get.ts",
+            &format!(
+                "export default defineEventHandler(async event => {{\n  const app = getQuery(event).app\n{}}})\n",
+                "  await callService(app, '/status')\n".repeat(n)
+            ),
+        );
+        commit_all(&repo, &format!("{n} sites"))
+    };
+    calls(1);
+    let (_, r) = report(&["--repo", repo.to_str().unwrap()]);
+    let sites = listed(&r, "unresolved", "items");
+    assert_eq!(sites.len(), 1, "{r}");
+    write(
+        &repo,
+        ".threatmap-checks.toml",
+        &format!(
+            "[[accept]]\nid = \"{}\"\ncount = 1\nreason = \"reviewed one site\"\n",
+            sites[0]
+        ),
+    );
+    let base = commit_all(&repo, "accept one site");
+    let two = calls(2);
+    let three = calls(3);
+    let (code, over) = report(&["--repo", repo.to_str().unwrap()]);
+    assert_eq!(code, 1);
+    assert_eq!(listed(&over, "unresolved", "accepted").len(), 1);
+    assert_eq!(listed(&over, "unresolved", "items").len(), 2);
+    for (from, to, new) in [
+        (&base, &two, 1),
+        (&base, &three, 2),
+        (&two, &three, 1),
+        (&three, &two, 0),
+        (&two, &base, 0),
+    ] {
+        let (code, d) = diff(&repo, from, to);
+        assert_eq!(d["new_findings"], new, "{d}");
+        assert_eq!(code, i32::from(new > 0), "{d}");
+    }
+}

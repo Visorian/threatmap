@@ -306,7 +306,9 @@ fn diff_lists_the_routes_a_new_entry_exposes() {
             .into_iter()
             .map(|(change, what, _)| format!("{change} {what}"))
             .collect::<Vec<_>>(),
-        ["added exposes gateway `wharf` → `POST /v1/courier/track` in courier (gateway.route)"]
+        [
+            "added exposes gateway `wharf` → `POST /v1/courier/track` in courier (gateway.route) prefix /v1/courier"
+        ]
     );
 }
 
@@ -711,5 +713,102 @@ fn a_route_table_entry_that_reads_nothing_is_reported() {
             ".threatmap.toml:[1,1] no file the route table names holds an entry at its routes key \
           (gateways[1].routes = \"entries\")"
         ]
+    );
+}
+
+#[test]
+fn httproute_exposure_preserves_listener_and_match_restrictions_independent_of_order() {
+    let tmp = TempDir::new("gw-scope");
+    let repo = tmp.path("harbor");
+    harbor(&repo, CONVENTIONS, "");
+    let route = "kind: HTTPRoute
+spec:
+  hostnames: [one.example, two.example]
+  parentRefs: [{name: edge, sectionName: internal, port: 443}]
+  rules:
+    - matches:
+        - path: {type: Exact, value: /health}
+          method: GET
+          headers: [{name: X-Tier, value: bronze}, {name: X-Group, value: staff}]
+          queryParams: [{name: token, value: sensitive}]
+      backendRefs: [{name: api, namespace: primary, port: 8080}]
+";
+    let reordered = route
+        .replace("one.example, two.example", "two.example, one.example")
+        .replace(
+            "{name: X-Tier, value: bronze}, {name: X-Group, value: staff}",
+            "{name: X-Group, value: staff}, {name: X-Tier, value: bronze}",
+        );
+    let changes = [
+        ("internal", "external"),
+        ("443", "8443"),
+        ("GET", "POST"),
+        ("bronze", "gold"),
+        ("sensitive", "changed"),
+        ("primary", "secondary"),
+        ("8080", "8000"),
+    ];
+    write(&repo, "deploy/original.yaml", route);
+    write(&repo, "deploy/reordered.yaml", &reordered);
+    for (from, to) in changes {
+        write(
+            &repo,
+            &format!("deploy/{from}.yaml"),
+            &route.replace(from, to),
+        );
+    }
+    commit_all(&repo, "compare route restrictions");
+    let g = graph(&repo, &[]);
+    let exposure = |name: &str| {
+        let path = format!("deploy/{name}.yaml");
+        let edge = g
+            .iter()
+            .find(|e| e["file"] == path && e["dst"] == API_HEALTH)
+            .unwrap();
+        edge["detail"].as_str().unwrap()
+    };
+    let original = exposure("original");
+    assert!(!original.contains("sensitive"));
+    assert_eq!(original, exposure("reordered"));
+    for (from, _) in changes {
+        assert_ne!(original, exposure(from), "{from}");
+    }
+}
+
+#[test]
+fn diff_detects_host_widening_when_the_gateway_and_backend_are_unchanged() {
+    let tmp = TempDir::new("gw-host");
+    let repo = tmp.path("harbor");
+    harbor(&repo, CONVENTIONS, "");
+    let route = "kind: HTTPRoute
+spec:
+  hostnames: [one.example]
+  parentRefs: [{name: edge}]
+  rules:
+    - matches: [{path: {type: Exact, value: /health}}]
+      backendRefs: [{name: api}]
+";
+    write(&repo, "deployment.yaml", route);
+    let base = commit_all(&repo, "restrict host");
+    write(
+        &repo,
+        "deployment.yaml",
+        &route.replace("  hostnames: [one.example]\n", ""),
+    );
+    let head = commit_all(&repo, "allow all hosts");
+    let (_, d) = diff(&repo, &base, &head);
+    let edges = group(&d, "edges");
+    assert_eq!(edges.len(), 2, "{d}");
+    assert!(
+        edges
+            .iter()
+            .any(|(change, what, _)| change == "removed" && what.contains("one.example")),
+        "{d}"
+    );
+    assert!(
+        edges
+            .iter()
+            .any(|(change, what, _)| change == "added" && !what.contains("one.example")),
+        "{d}"
     );
 }
