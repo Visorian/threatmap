@@ -1240,3 +1240,41 @@ fn the_edges_packer_offers_the_route_a_call_site_reaches_right_after_it() {
         edges[1].1
     );
 }
+
+#[test]
+fn dapr_invocation_options_and_arrays_are_not_silently_discarded() {
+    let tmp = TempDir::new("graph-dapr-options");
+    let repo = tmp.path("shop");
+    platform(&repo);
+    let file = "services/gateway/lib/options.ts";
+    write(
+        &repo,
+        file,
+        "const baseURL = '/v1.0/invoke/orders/method'
+const client = axios.create({ baseURL })
+axios({ url: '/v1.0/invoke/orders/method/order/42' })
+requestBatch(['/v1.0/invoke/orders/method/order/42'])
+defineEventHandler(async () => fetch('/v1.0/invoke/orders/method/order/42'))
+Promise.all([fetch('/v1.0/invoke/orders/method/order/43')])
+defineEventHandler({ handler: async () => fetch('/v1.0/invoke/orders/method/order/44') })
+logger.info({ msg: 'forwarding to /v1.0/invoke/orders/method/order/45' })
+const urls = [baseURL]
+requestBatch(urls)
+",
+    );
+    commit_all(&repo, "object and array Dapr options");
+    let g = Lines::of(&repo);
+    let unresolved: Vec<_> = g
+        .unresolved
+        .iter()
+        .filter(|u| u["file"] == file && u["rule"] == "invoke.dapr-url")
+        .map(|u| u["lines"][0].as_u64().unwrap())
+        .collect();
+    assert_eq!(unresolved, [2, 3, 4, 10]);
+    let calls: Vec<_> = g
+        .edges("invoke.dapr-url", file)
+        .iter()
+        .map(|e| e["lines"][0].as_u64().unwrap())
+        .collect();
+    assert_eq!(calls, [5, 6, 7]);
+}

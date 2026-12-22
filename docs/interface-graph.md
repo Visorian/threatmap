@@ -31,7 +31,7 @@ The first line is a header (`"type": "graph"`) containing the format version, re
 
 ### Input coverage
 
-Rebuild snapshots and republish portable graphs for graph rules v12. The graph header and each entry in `flows --json`'s `repos` include `coverage`. The diff JSON includes repository lists for both revisions under `coverage.base` and `coverage.head`.
+Rebuild snapshots and republish portable graphs for graph rules v13. The graph header and each entry in `flows --json`'s `repos` include `coverage`. The diff JSON includes repository lists for both revisions under `coverage.base` and `coverage.head`.
 
 - `tracked` counts regular Git blobs. Symlinks and submodules are outside that count.
 - `selected` counts paths chosen by the graph rules. `read` counts the selected files whose contents were read.
@@ -59,14 +59,14 @@ Each node, edge, and unresolved site records the rule that produced it.
 | --- | --- |
 | `route.nitro`, `route.reexport` | Route files and re-exported handlers. Calls reach the requested route first, then its handler |
 | `invoke.client` | Calls to client functions configured in `[[clients]]` |
-| `invoke.dapr-header`, `invoke.dapr-url` | Dapr invocations by header or URL, including local and imported URL constants |
+| `invoke.dapr-header`, `invoke.dapr-url` | Dapr invocations by header or URL, including local and imported URL constants. For client options and batches, Threatmap checks `url`, `baseURL` and direct array entries. It reports an unresolved site when the final request is unknown |
 | `invoke.wrapper` | Invocations whose service, method, or path comes from callers, followed up to three calls out |
 | `http.client` | Requests built as `${base}/prefix${path}` by a helper, linked to the matching route or recorded as an endpoint |
 | `operation.define`, `operation.route` | Operations declared by `[[operations]]` functions and the routes serving them |
 | `openapi.operation`, `openapi.serve`, `openapi.names-operation`, `openapi.client` | OpenAPI operations, serving routes, linked defined operations, and calling clients |
 | `acl.callers` | Allow-list entries granting a caller access to an app ID |
 | `keys.trust` | Services holding trusted keys for a caller |
-| `go.operation`, `go.operation-use`, `go.command-map` | Go operation tables, uses resolved by directory and import path, and mapped commands |
+| `go.operation`, `go.operation-use`, `go.command-map` | Go operation tables, uses resolved by import path, package name and alias, and mapped commands |
 | `contract.file` | Contract files with their Git blob IDs |
 | `gateway.route`, `gateway.httproute` | Gateways and exposed routes from `[[gateways]]` tables or `HTTPRoute` documents (see [Gateways](extraction.md#gateways)) |
 | `guard.middleware`, `guard.call`, `guard.option` | Declared guards and the routes they cover (see [Guards](extraction.md#guards)) |
@@ -142,11 +142,12 @@ Threatmap omits empty groups and lists changes in this order:
 3. Evidence hidden by a `.threatmap.toml` edit.
 4. Check findings new at head, resolved since base, or `unaccepted` because an accept entry's evidence changed at head.
 5. Routes and operations added, removed, or changed in name, method, path, service or scopes. Operation scopes can use imported constants. Unreadable scope expressions produce unresolved sites.
-6. Edges added or removed, including cross-repository joins, shared module ownership (`runs-in`) and gateway exposure restrictions.
-7. Guards added to or removed from routes, and [changed guard implementations](extraction.md#implementation-tracking-in-diff).
-8. Allow-list and trust entries added or removed.
-9. Contract copies whose content or pairing changed.
-10. Unresolved sites that appeared or disappeared.
+6. Modules whose owning service changed at the same path (`modules` in JSON).
+7. Edges added or removed, including cross-repository joins, shared module ownership (`runs-in`), gateway exposure restrictions and filter changes.
+8. Guards added to or removed from routes, and [changed guard implementations](extraction.md#implementation-tracking-in-diff).
+9. Allow-list and trust entries added or removed.
+10. Contract copies whose content or pairing changed.
+11. Unresolved sites that appeared or disappeared.
 
 Added and changed items cite head; removed items cite base.
 

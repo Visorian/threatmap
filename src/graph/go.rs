@@ -7,10 +7,16 @@ use crate::conventions::GoOperations;
 use std::collections::{BTreeMap, HashMap};
 use tree_sitter::{Node as TsNode, Tree};
 
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+struct Package<'a> {
+    directory: &'a str,
+    name: &'a str,
+}
+
 struct GoFile<'a> {
     f: &'a SourceFile,
     tree: &'a Tree,
-    package: &'a str,
+    package: Package<'a>,
 }
 
 fn kids<'t>(n: TsNode<'t>) -> Vec<TsNode<'t>> {
@@ -26,7 +32,7 @@ fn dir(p: &str) -> &str {
     p.rsplit_once('/').map_or("", |(d, _)| d)
 }
 
-/// Package-level constants and variables of one directory, by name.
+/// Constants and variables declared in one package, by name.
 type Scope<'a> = HashMap<String, (usize, TsNode<'a>)>;
 
 /// The string a constant expression evaluates to: literals, `+` and names of the package.
@@ -124,13 +130,20 @@ pub fn extract(g: &mut Graph, files: &[&SourceFile], conv: &GoOperations, thread
                     .entry(f.path.clone())
                     .or_insert_with(|| "Go syntax error".into());
             }
-            let package = kids(tree.root_node())
+            let name = kids(tree.root_node())
                 .into_iter()
                 .find(|n| n.kind() == "package_clause")
                 .and_then(|p| p.named_child(0))
                 .map(|n| &f.text[n.byte_range()])
                 .unwrap_or_default();
-            GoFile { f, tree, package }
+            GoFile {
+                f,
+                tree,
+                package: Package {
+                    directory: dir(&f.path),
+                    name,
+                },
+            }
         })
         .collect();
     if gofiles.is_empty() {
@@ -143,13 +156,13 @@ pub fn extract(g: &mut Graph, files: &[&SourceFile], conv: &GoOperations, thread
             .max_by_key(|(d, _)| d.len())
     };
     let module_of = |p: &str| module(p).map(|(_, m)| m.clone());
-    // Go package names can repeat across directories. Resolve imports against
-    // the full path under the nearest go.mod, then use the directory as identity.
-    let mut packages: HashMap<String, Vec<(&str, &str)>> = HashMap::new();
-    let mut scopes: BTreeMap<&str, Scope> = BTreeMap::new();
+    // Files with different build constraints can declare different packages in
+    // one directory. Keep every name at its import path and isolate declarations.
+    let mut packages: HashMap<String, Vec<Package>> = HashMap::new();
+    let mut scopes: BTreeMap<Package, Scope> = BTreeMap::new();
     for (fi, gf) in gofiles.iter().enumerate() {
-        let directory = dir(&gf.f.path);
-        let scope = scopes.entry(directory).or_insert_with(|| {
+        let directory = gf.package.directory;
+        let scope = scopes.entry(gf.package).or_insert_with(|| {
             if let Some((root, name)) = module(&gf.f.path) {
                 let relative = directory[root.len()..].trim_start_matches('/');
                 let path = if relative.is_empty() {
@@ -157,10 +170,7 @@ pub fn extract(g: &mut Graph, files: &[&SourceFile], conv: &GoOperations, thread
                 } else {
                     format!("{name}/{relative}")
                 };
-                packages
-                    .entry(path)
-                    .or_default()
-                    .push((gf.package, directory));
+                packages.entry(path).or_default().push(gf.package);
             }
             Scope::new()
         });
@@ -186,9 +196,9 @@ pub fn extract(g: &mut Graph, files: &[&SourceFile], conv: &GoOperations, thread
 
     // Commands refer to operations by name. Go references use package variables.
     let mut ops: HashMap<String, Vec<usize>> = HashMap::new();
-    let mut vars: HashMap<(&str, &str), usize> = HashMap::new();
+    let mut vars: HashMap<(Package, &str), usize> = HashMap::new();
     for (fi, gf) in gofiles.iter().enumerate() {
-        let scope = &scopes[dir(&gf.f.path)];
+        let scope = &scopes[&gf.package];
         let mut lits = Vec::new();
         all_of(gf.tree.root_node(), "composite_literal", &mut lits);
         for c in lits {
@@ -282,7 +292,7 @@ pub fn extract(g: &mut Graph, files: &[&SourceFile], conv: &GoOperations, thread
             });
             ops.entry(name).or_default().push(id);
             if let Some(v) = var {
-                vars.insert((dir(&gf.f.path), v), id);
+                vars.insert((gf.package, v), id);
             }
         }
     }
@@ -298,7 +308,7 @@ pub fn extract(g: &mut Graph, files: &[&SourceFile], conv: &GoOperations, thread
                 _ => {}
             }
         }
-        let mut imports: HashMap<&str, Vec<&str>> = HashMap::new();
+        let mut imports: HashMap<&str, Vec<Package>> = HashMap::new();
         for spec in specs {
             let Some(path) = spec.child_by_field_name("path") else {
                 continue;
@@ -307,11 +317,11 @@ pub fn extract(g: &mut Graph, files: &[&SourceFile], conv: &GoOperations, thread
             let alias = spec
                 .child_by_field_name("name")
                 .map(|n| &gf.f.text[n.byte_range()]);
-            for &(package, directory) in packages.get(path).into_iter().flatten() {
+            for &package in packages.get(path).into_iter().flatten() {
                 imports
-                    .entry(alias.unwrap_or(package))
+                    .entry(alias.unwrap_or(package.name))
                     .or_default()
-                    .push(directory);
+                    .push(package);
             }
         }
         let mut seen = std::collections::BTreeSet::new();
@@ -326,7 +336,7 @@ pub fn extract(g: &mut Graph, files: &[&SourceFile], conv: &GoOperations, thread
             let mut refs = Vec::new();
             super::all_of(body, &["selector_expression", "identifier"], &mut refs);
             for r in refs {
-                let key = if r.kind() == "selector_expression" {
+                let op = if r.kind() == "selector_expression" {
                     let (Some(o), Some(f)) = (
                         r.child_by_field_name("operand"),
                         r.child_by_field_name("field"),
@@ -334,30 +344,44 @@ pub fn extract(g: &mut Graph, files: &[&SourceFile], conv: &GoOperations, thread
                         continue;
                     };
                     let qualifier = &gf.f.text[o.byte_range()];
-                    let Some(dirs) = imports.get(qualifier) else {
+                    let Some(packages) = imports.get(qualifier) else {
                         continue;
                     };
                     let field = &gf.f.text[f.byte_range()];
-                    let [directory] = dirs.as_slice() else {
-                        if dirs.iter().any(|d| vars.contains_key(&(*d, field))) {
-                            g.unresolved(
-                                "go.operation-use",
-                                cite(gf.f, r),
-                                "the imported package names multiple directories".into(),
-                                format!("{qualifier}.{field}"),
-                            );
-                        }
-                        continue;
+                    // An alias can identify an operation across build variants
+                    // in one directory, but cannot select between module roots.
+                    let mut matches = packages.iter().filter_map(|&p| vars.get(&(p, field)));
+                    let Some(&op) = matches.next() else { continue };
+                    let ambiguity = if packages
+                        .windows(2)
+                        .any(|p| p[0].directory != p[1].directory)
+                    {
+                        Some("the imported package names multiple directories")
+                    } else if matches.next().is_some() {
+                        Some("multiple packages define the imported operation")
+                    } else {
+                        None
                     };
-                    (*directory, field)
+                    if let Some(reason) = ambiguity {
+                        g.unresolved(
+                            "go.operation-use",
+                            cite(gf.f, r),
+                            reason.into(),
+                            format!("{qualifier}.{field}"),
+                        );
+                        continue;
+                    }
+                    op
                 } else {
                     let name = &gf.f.text[r.byte_range()];
                     if imports.contains_key(name) {
                         continue;
                     }
-                    (dir(&gf.f.path), name)
+                    let Some(&op) = vars.get(&(gf.package, name)) else {
+                        continue;
+                    };
+                    op
                 };
-                let Some(&op) = vars.get(&key) else { continue };
                 let line = r.start_position().row + 1;
                 if !seen.insert((line, op)) {
                     continue;
@@ -399,7 +423,7 @@ pub fn extract(g: &mut Graph, files: &[&SourceFile], conv: &GoOperations, thread
         return;
     }
     for (fi, gf) in gofiles.iter().enumerate() {
-        let scope = &scopes[dir(&gf.f.path)];
+        let scope = &scopes[&gf.package];
         let mut lits = Vec::new();
         all_of(gf.tree.root_node(), "composite_literal", &mut lits);
         for c in lits {

@@ -2401,8 +2401,21 @@ impl<'m> Ctx<'m> {
         if at.n.kind() == "string" {
             return self.txt(at).contains(DAPR_INVOKE);
         }
+        // Inspect only URL fields and direct batch elements. Nested requests
+        // in callbacks or Promise.all have their own call sites.
         match self.eval(at, root, 0) {
-            Val::Func(..) | Val::Obj(_) | Val::Array(_) => false,
+            Val::Func(..) => false,
+            Val::Obj(o) => o.props.iter().any(|(key, t)| {
+                matches!(key.as_str(), "url" | "baseURL") && has_marker(&self.force(t, 0))
+            }),
+            Val::Array(array) => {
+                let mut cursor = array.at.n.walk();
+                array.at.n.named_children(&mut cursor).any(|n| {
+                    !is_function(n.kind())
+                        && !matches!(n.kind(), "call_expression" | "comment")
+                        && has_marker(&self.eval(At { m: array.at.m, n }, &array.env, 0))
+                })
+            }
             value => has_marker(&value) || self.txt(at).contains(DAPR_INVOKE),
         }
     }

@@ -31,6 +31,7 @@ const SPEC: Spec = Spec {
   Interface changes of the repository between two revisions, built from their Git blobs with
   the conventions each revision carries (or --conventions for both): edits to the conventions
   and checks files; routes and operations added, removed or changed (method, path, scopes);
+  changes to the service owning a module;
   edges added or removed, joins to the other repositories included; guards added to or removed
   from routes, or whose implementing module changed; allow-list and trust entries; contract
   copies whose content or pairing changed; unresolved sites that appeared or disappeared; and
@@ -257,6 +258,41 @@ impl Diff<'_> {
             }
         }
         out
+    }
+
+    /// A module key identifies a path. Its service can change without a single
+    /// edit to that file or its calls. Shared importers are separate runs-in edges.
+    fn module_owners(&self) -> Vec<Change> {
+        let base = &self.base.repos[0].g;
+        let owner = |n: &Node| {
+            n.service
+                .as_ref()
+                .map_or_else(|| "no service package".to_owned(), |s| format!("`{s}`"))
+        };
+        let mut changes = Vec::new();
+        for n in self.head.repos[0]
+            .g
+            .nodes
+            .iter()
+            .filter(|n| n.kind == "module")
+        {
+            if let Some(i) = base.find(&n.key)
+                && base.nodes[i].service != n.service
+            {
+                changes.push(Change::plain(
+                    "changed",
+                    format!(
+                        "module `{}` in {}, was in {}",
+                        n.cite.file,
+                        owner(n),
+                        owner(&base.nodes[i])
+                    ),
+                    Side::Head,
+                    vec![(0, n.cite.clone())],
+                ));
+            }
+        }
+        changes
     }
 
     /// Links of the diffed repository, and joins of it with the others, each join once. Contract
@@ -1380,15 +1416,16 @@ fn compare(a: &Args, model: Option<&str>) -> Result<ExitCode> {
             checks::parse(t, &format!("{} at {at}", checks::FILE)).ok()
         })
     };
-    if let (Some(b), Some(h)) = (
-        own_checks(&checks_at.0, &base_sha),
-        own_checks(&checks_at.1, &head_sha),
-    ) && !(b.zones.is_empty() && h.zones.is_empty())
+    let base_checks = own_checks(&checks_at.0, &base_sha);
+    let head_checks = own_checks(&checks_at.1, &head_sha);
+    let policies = base_checks.as_ref().zip(head_checks.as_ref());
+    if let Some((b, h)) = policies
+        && !(b.zones.is_empty() && h.zones.is_empty())
     {
         groups.push(Group {
             key: "zones",
             title: "Zones of the repository's own checks file",
-            items: zone_moves(&d, &b, &h),
+            items: zone_moves(&d, b, h),
         });
     }
     groups.extend([
@@ -1411,6 +1448,11 @@ fn compare(a: &Args, model: Option<&str>) -> Result<ExitCode> {
             key: "operations",
             title: "Operations",
             items: d.nodes("operation"),
+        },
+        Group {
+            key: "modules",
+            title: "Module ownership",
+            items: d.module_owners(),
         },
         Group {
             key: "edges",
@@ -1482,7 +1524,10 @@ fn compare(a: &Args, model: Option<&str>) -> Result<ExitCode> {
             new.iter().map(|(_, n)| n).sum(),
         )?;
         let strict = a.switch("strict");
-        fail |= strict && report.enforce(&d, &checks, &rh);
+        let policy_edit = policies.filter(|_| {
+            a.opt("checks").is_none() && checks_at.1.is_some() && checks_at.0 != checks_at.1
+        });
+        fail |= strict && report.enforce(&d, &checks, &rh, policy_edit);
         if a.switch("json") {
             let mut output = serde_json::to_value(&report)?;
             if strict {
