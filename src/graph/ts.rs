@@ -2401,17 +2401,23 @@ impl<'m> Ctx<'m> {
         if at.n.kind() == "string" {
             return self.txt(at).contains(DAPR_INVOKE);
         }
-        let value = self.eval(at, root, 0);
-        if matches!(value, Val::Func(..)) {
-            return false;
-        }
-        // Options and batches are sites too. Leave their target unresolved when
-        // the client determines the final request path or method at run time.
-        has_marker(&value)
-            || self.txt(at).contains(DAPR_INVOKE)
-            || matches!(&value, Val::Obj(o) if o.props.iter().any(|(key, t)| {
+        // Inspect only URL fields and direct batch elements. Nested requests
+        // in callbacks or Promise.all have their own call sites.
+        match self.eval(at, root, 0) {
+            Val::Func(..) => false,
+            Val::Obj(o) => o.props.iter().any(|(key, t)| {
                 matches!(key.as_str(), "url" | "baseURL") && has_marker(&self.force(t, 0))
-            }))
+            }),
+            Val::Array(array) => {
+                let mut cursor = array.at.n.walk();
+                array.at.n.named_children(&mut cursor).any(|n| {
+                    !is_function(n.kind())
+                        && !matches!(n.kind(), "call_expression" | "comment")
+                        && has_marker(&self.eval(At { m: array.at.m, n }, &array.env, 0))
+                })
+            }
+            value => has_marker(&value) || self.txt(at).contains(DAPR_INVOKE),
+        }
     }
 
     /// Whether the text of an options argument names `dapr-app-id` inside `headers` literally,

@@ -59,7 +59,7 @@ Each node, edge, and unresolved site records the rule that produced it.
 | --- | --- |
 | `route.nitro`, `route.reexport` | Route files and re-exported handlers. Calls reach the requested route first, then its handler |
 | `invoke.client` | Calls to client functions configured in `[[clients]]` |
-| `invoke.dapr-header`, `invoke.dapr-url` | Dapr invocations by header or URL, including local and imported URL constants. Client options and batches with an invocation URL can produce an unresolved site when the final request is unknown |
+| `invoke.dapr-header`, `invoke.dapr-url` | Dapr invocations by header or URL, including local and imported URL constants. For client options and batches, Threatmap checks `url`, `baseURL` and direct array entries. It reports an unresolved site when the final request is unknown |
 | `invoke.wrapper` | Invocations whose service, method, or path comes from callers, followed up to three calls out |
 | `http.client` | Requests built as `${base}/prefix${path}` by a helper, linked to the matching route or recorded as an endpoint |
 | `operation.define`, `operation.route` | Operations declared by `[[operations]]` functions and the routes serving them |

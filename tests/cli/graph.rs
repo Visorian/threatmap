@@ -1255,6 +1255,11 @@ const client = axios.create({ baseURL })
 axios({ url: '/v1.0/invoke/orders/method/order/42' })
 requestBatch(['/v1.0/invoke/orders/method/order/42'])
 defineEventHandler(async () => fetch('/v1.0/invoke/orders/method/order/42'))
+Promise.all([fetch('/v1.0/invoke/orders/method/order/43')])
+defineEventHandler({ handler: async () => fetch('/v1.0/invoke/orders/method/order/44') })
+logger.info({ msg: 'forwarding to /v1.0/invoke/orders/method/order/45' })
+const urls = [baseURL]
+requestBatch(urls)
 ",
     );
     commit_all(&repo, "object and array Dapr options");
@@ -1265,8 +1270,11 @@ defineEventHandler(async () => fetch('/v1.0/invoke/orders/method/order/42'))
         .filter(|u| u["file"] == file && u["rule"] == "invoke.dapr-url")
         .map(|u| u["lines"][0].as_u64().unwrap())
         .collect();
-    assert_eq!(unresolved, [2, 3, 4]);
-    let calls = g.edges("invoke.dapr-url", file);
-    assert_eq!(calls.len(), 1, "{calls:?}");
-    assert_eq!(calls[0]["lines"][0], 5);
+    assert_eq!(unresolved, [2, 3, 4, 10]);
+    let calls: Vec<_> = g
+        .edges("invoke.dapr-url", file)
+        .iter()
+        .map(|e| e["lines"][0].as_u64().unwrap())
+        .collect();
+    assert_eq!(calls, [5, 6, 7]);
 }
