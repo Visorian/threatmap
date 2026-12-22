@@ -2,11 +2,10 @@
 
 # Threatmap
 
-[![Latest release][version-badge]][release] [![GitHub release downloads][downloads-badge]](https://github.com/Visorian/threatmap/releases) [![Apache 2.0 license][license-badge]](LICENSE) [![OpenSSF Scorecard][scorecard-badge]](https://scorecard.dev/viewer/?uri=github.com/Visorian/threatmap)
+[![Latest release][version-badge]][release] [![Apache 2.0 license][license-badge]](LICENSE) [![OpenSSF Scorecard][scorecard-badge]](https://scorecard.dev/viewer/?uri=github.com/Visorian/threatmap)
 
 [version-badge]: https://img.shields.io/github/v/release/Visorian/threatmap?label=version&labelColor=25283f&color=a5afff
 [release]: https://github.com/Visorian/threatmap/releases/latest
-[downloads-badge]: https://img.shields.io/github/downloads/Visorian/threatmap/total?label=release%20downloads&labelColor=25283f&color=76e5cb
 [license-badge]: https://img.shields.io/github/license/Visorian/threatmap?labelColor=25283f&color=a5afff
 [scorecard-badge]: https://img.shields.io/ossf-scorecard/github.com/Visorian/threatmap?label=OpenSSF%20Scorecard&labelColor=25283f
 
