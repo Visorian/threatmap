@@ -253,23 +253,24 @@ fn directory_impact_keeps_base_mappings_and_cites_the_changed_document() {
     );
 }
 
+fn strict_command(repo: &Path, base: &str, head: &str) -> Command {
+    plain(&[
+        "impact",
+        "--repo",
+        repo.to_str().unwrap(),
+        "--base",
+        base,
+        "--head",
+        head,
+        "--threat-model",
+        MODEL,
+        "--strict",
+        "--json",
+    ])
+}
+
 fn strict(repo: &Path, base: &str, head: &str, code: i32) -> Value {
-    let output = run_code(
-        plain(&[
-            "impact",
-            "--repo",
-            repo.to_str().unwrap(),
-            "--base",
-            base,
-            "--head",
-            head,
-            "--threat-model",
-            MODEL,
-            "--strict",
-            "--json",
-        ]),
-        code,
-    );
+    let output = run_code(strict_command(repo, base, head), code);
     serde_json::from_slice(&output.stdout).unwrap()
 }
 
@@ -472,8 +473,11 @@ fn strict_impact_reviews_removing_an_accepted_call_and_its_exception() {
     write(&repo, policy, &accepted);
     let base = commit_all(&repo, "accept the call");
     write(&repo, path, HANDLER);
+    let stale = commit_all(&repo, "remove the call but leave the exception");
+    write(&repo, "README", "unmapped documentation");
+    let docs = commit_all(&repo, "docs");
     write(&repo, policy, FORBID_VAULT);
-    let fixed = commit_all(&repo, "remove the call and its exception");
+    let fixed = commit_all(&repo, "remove the exception");
     let review = strict(&repo, &base, &fixed, 1);
     assert_eq!(review["gate"]["verdict"], "review", "{review}");
     assert_eq!(review["newFindings"], 0);
@@ -484,14 +488,76 @@ fn strict_impact_reviews_removing_an_accepted_call_and_its_exception() {
             .iter()
             .any(|f| f["change"] == "stale")
     );
-    // An unrelated PR cannot clear a mismatch inherited from its target.
-    write(&repo, policy, &accepted);
-    let stale = commit_all(&repo, "old exception on target");
-    write(&repo, "README", "unmapped documentation");
-    let docs = commit_all(&repo, "docs");
+    let left_behind = strict(&repo, &base, &stale, 1);
+    assert_eq!(left_behind["gate"]["verdict"], "fail", "{left_behind}");
+
+    // If the target already has a stale entry, allow its removal for review.
     let blocked = strict(&repo, &stale, &docs, 1);
     assert_eq!(blocked["gate"]["verdict"], "fail", "{blocked}");
     assert_eq!(blocked["state"], "none");
+    let cleanup = strict(&repo, &docs, &fixed, 1);
+    assert_eq!(cleanup["gate"]["verdict"], "review", "{cleanup}");
+    assert_eq!(cleanup["state"], "boundary-touched");
+
+    // A repository edit cannot repair a separate policy supplied by CI.
+    let external = tmp.path("policy.toml");
+    std::fs::write(&external, &accepted).unwrap();
+    let mut command = strict_command(&repo, &docs, &fixed);
+    command.arg("--checks").arg(&external);
+    let output = run_code(command, 1);
+    let external: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(external["gate"]["verdict"], "fail", "{external}");
+
+    write(&repo, policy, "[invalid");
+    let invalid = commit_all(&repo, "break the policy");
+    assert_eq!(strict(&repo, &base, &invalid, 1)["gate"]["verdict"], "fail");
+}
+
+#[test]
+fn strict_impact_only_reviews_corrected_exception_counts() {
+    let tmp = TempDir::new("impact-count");
+    let repo = tmp.path("shop");
+    strict_shop(&repo);
+    let path = "services/plaza/routes/home.get.ts";
+    let calls = |n: usize| {
+        format!(
+            "export default defineEventHandler(async (event) => {{\n{}}})\n",
+            "  await callService(getQuery(event).app, '/status')\n".repeat(n)
+        )
+    };
+    write(&repo, path, &calls(2));
+    commit_all(&repo, "two calls");
+    let (_, findings) = super::checks::report(&["--repo", repo.to_str().unwrap()]);
+    let ids = super::checks::listed(&findings, "unresolved", "items");
+    assert_eq!(ids.len(), 2, "{findings}");
+    let id = ids[0].trim_end_matches(".2");
+    let policy = |count: usize| {
+        write(
+            &repo,
+            ".threatmap-checks.toml",
+            &format!(
+                "{FORBID_VAULT}\n[[accept]]\nid = \"{id}\"\ncount = {count}\nreason = \"migration\"\n"
+            ),
+        );
+        commit_all(&repo, "update exception count")
+    };
+    let base = policy(2);
+    write(&repo, path, &calls(1));
+    let loose = commit_all(&repo, "remove one call");
+    let fixed = policy(1);
+    let wider = policy(3);
+    write(&repo, path, &calls(3));
+    let extra = commit_all(&repo, "add more calls");
+    for (from, to, verdict) in [
+        (&base, &loose, "fail"),
+        (&base, &fixed, "review"),
+        (&loose, &fixed, "review"),
+        (&base, &wider, "fail"),
+        (&base, &extra, "fail"),
+    ] {
+        let report = strict(&repo, from, to, 1);
+        assert_eq!(report["gate"]["verdict"], verdict, "{report}");
+    }
 }
 
 #[test]

@@ -1416,15 +1416,16 @@ fn compare(a: &Args, model: Option<&str>) -> Result<ExitCode> {
             checks::parse(t, &format!("{} at {at}", checks::FILE)).ok()
         })
     };
-    if let (Some(b), Some(h)) = (
-        own_checks(&checks_at.0, &base_sha),
-        own_checks(&checks_at.1, &head_sha),
-    ) && !(b.zones.is_empty() && h.zones.is_empty())
+    let base_checks = own_checks(&checks_at.0, &base_sha);
+    let head_checks = own_checks(&checks_at.1, &head_sha);
+    let policies = base_checks.as_ref().zip(head_checks.as_ref());
+    if let Some((b, h)) = policies
+        && !(b.zones.is_empty() && h.zones.is_empty())
     {
         groups.push(Group {
             key: "zones",
             title: "Zones of the repository's own checks file",
-            items: zone_moves(&d, &b, &h),
+            items: zone_moves(&d, b, h),
         });
     }
     groups.extend([
@@ -1523,7 +1524,10 @@ fn compare(a: &Args, model: Option<&str>) -> Result<ExitCode> {
             new.iter().map(|(_, n)| n).sum(),
         )?;
         let strict = a.switch("strict");
-        fail |= strict && report.enforce(&d, &checks, &rh, &unheld_before);
+        let policy_edit = policies.filter(|_| {
+            a.opt("checks").is_none() && checks_at.1.is_some() && checks_at.0 != checks_at.1
+        });
+        fail |= strict && report.enforce(&d, &checks, &rh, policy_edit);
         if a.switch("json") {
             let mut output = serde_json::to_value(&report)?;
             if strict {

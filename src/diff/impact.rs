@@ -2,6 +2,7 @@
 //! An affected section calls for review. Strict mode enforces that review in CI.
 use super::{Diff, Group};
 use crate::checkout::git_bytes;
+use crate::checks::Checks;
 use crate::conventions::glob;
 use crate::model::{self, Section};
 use crate::util::{Args, Spec};
@@ -83,9 +84,9 @@ impl Report {
     pub(super) fn enforce(
         &mut self,
         d: &Diff,
-        checks: &crate::checks::Checks,
+        checks: &Checks,
         head: &crate::flows::Report,
-        unheld_before: &BTreeMap<&str, usize>,
+        policy_edit: Option<(&Checks, &Checks)>,
     ) -> bool {
         let mut reasons = Vec::new();
         if self.state == "unknown" {
@@ -120,14 +121,34 @@ impl Report {
         if failing > 0 {
             reasons.push(format!("{failing} failing checks at head"));
         }
-        // Removing a previously accepted site leaves the target policy with
-        // fewer matches. The diff already flags this for review. Existing
-        // mismatches and counts above the approved limit still block.
-        if head.unheld.iter().any(|(a, n)| {
-            !a.id.starts_with(crate::flows::HIDDEN)
-                && (*n > a.count || unheld_before.contains_key(a.id.as_str()))
-        }) {
-            reasons.push("stale or loose accept entries".into());
+        // The target policy still judges findings. Only use the PR's policy
+        // to confirm it actually removes or corrects a mismatched exception.
+        // Entries added to the target since the fork are not edits by this PR.
+        if !head.unheld.is_empty() {
+            let mut corrections = BTreeMap::new();
+            if let Some((base, proposed)) = policy_edit {
+                let counts: BTreeMap<_, _> = proposed
+                    .accepts
+                    .iter()
+                    .map(|a| (a.id.as_str(), a.count))
+                    .collect();
+                for a in &base.accepts {
+                    let count = counts.get(a.id.as_str()).copied();
+                    if count != Some(a.count) {
+                        corrections.insert(a.id.as_str(), count);
+                    }
+                }
+            }
+            if head.unheld.iter().any(|(a, n)| {
+                let corrected = match corrections.get(a.id.as_str()) {
+                    Some(None) => true, // Removed in the PR.
+                    Some(Some(count)) => count == n,
+                    None => false,
+                };
+                !a.id.starts_with(crate::flows::HIDDEN) && (*n > a.count || !corrected)
+            }) {
+                reasons.push("remove stale accept entries or correct their counts".into());
+            }
         }
         if self.new_findings > 0 {
             reasons.push(format!("{} new failing findings", self.new_findings));
