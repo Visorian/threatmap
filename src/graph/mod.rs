@@ -26,7 +26,7 @@ use tree_sitter::{Language, Parser, Tree};
 
 /// Rules and what they extract; recorded in the snapshot with the graph, beside the conventions
 /// they were given.
-pub const DESCRIPTION: &str = "interface graph v12 (input coverage, requested route identity, gateway matches, resolved scopes, Go package paths; calls matched as h3/radix3 route; repository conventions \
+pub const DESCRIPTION: &str = "interface graph v13 (input coverage, requested route identity, Dapr option sites, gateway matches and filters, resolved scopes, Go package scopes; calls matched as h3/radix3 route; repository conventions \
 from .threatmap.toml; unresolved sites with their enclosing function and candidate routes, an \
 invocation whose app id is not a literal with those its path reaches in any service): route.nitro, route.reexport, invoke.client, invoke.dapr-header, invoke.dapr-url, \
 invoke.wrapper (up to three hops), http.client, operation.define, operation.route, acl.callers, keys.trust, \

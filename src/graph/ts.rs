@@ -2401,10 +2401,17 @@ impl<'m> Ctx<'m> {
         if at.n.kind() == "string" {
             return self.txt(at).contains(DAPR_INVOKE);
         }
-        match self.eval(at, root, 0) {
-            Val::Func(..) | Val::Obj(_) | Val::Array(_) => false,
-            value => has_marker(&value) || self.txt(at).contains(DAPR_INVOKE),
+        let value = self.eval(at, root, 0);
+        if matches!(value, Val::Func(..)) {
+            return false;
         }
+        // Options and batches are sites too. Leave their target unresolved when
+        // the client determines the final request path or method at run time.
+        has_marker(&value)
+            || self.txt(at).contains(DAPR_INVOKE)
+            || matches!(&value, Val::Obj(o) if o.props.iter().any(|(key, t)| {
+                matches!(key.as_str(), "url" | "baseURL") && has_marker(&self.force(t, 0))
+            }))
     }
 
     /// Whether the text of an options argument names `dapr-app-id` inside `headers` literally,

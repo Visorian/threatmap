@@ -256,6 +256,41 @@ fn restrictions(m: &J) -> String {
     out
 }
 
+/// Filters may contain credentials. Hash their parsed contents, preserving
+/// list order but ignoring mapping order, comments and source positions.
+fn filters(entry: &J, label: &str) -> String {
+    fn fields<'a>(value: &'a J, out: &mut Vec<&'a str>) {
+        match &value.kind {
+            Kind::Object(entries) => {
+                let mut entries: Vec<_> = entries.iter().collect();
+                entries.sort_by(|a, b| a.0.cmp(&b.0));
+                out.push("{");
+                for (key, v) in entries {
+                    out.extend(["key", key.as_str()]);
+                    fields(v, out);
+                }
+                out.push("}");
+            }
+            Kind::Array(items) => {
+                out.push("[");
+                for v in items {
+                    fields(v, out);
+                }
+                out.push("]");
+            }
+            Kind::Str(s) => out.extend(["value", s.as_str()]),
+            Kind::Other => out.push("null"),
+        }
+    }
+
+    let Some(value) = entry.get("filters") else {
+        return String::new();
+    };
+    let mut parts = Vec::new();
+    fields(value, &mut parts);
+    format!(" {label} {}", crate::util::fields_digest(parts.into_iter()))
+}
+
 /// Rule `gateway.httproute`: each rule of an `HTTPRoute` document sends the requests of every
 /// gateway its `parentRefs` name that its path matches select to its `backendRefs`. A match
 /// without a path is `PathPrefix /`, as is a rule without matches; a `RegularExpression` match
@@ -323,6 +358,7 @@ fn httproutes(g: &mut Graph, files: &BTreeMap<&str, &SourceFile>) -> Vec<Entry> 
                 })
                 .collect();
             for rule in spec.get("rules").map(J::items).unwrap_or_default() {
+                let rule_filters = filters(rule, "filters");
                 let backends: Vec<_> = rule
                     .get("backendRefs")
                     .map(J::items)
@@ -330,7 +366,8 @@ fn httproutes(g: &mut Graph, files: &BTreeMap<&str, &SourceFile>) -> Vec<Entry> 
                     .iter()
                     .filter_map(|b| {
                         let name = b.get("name")?.str()?;
-                        let mut target = String::new();
+                        let mut target = rule_filters.clone();
+                        target.push_str(&filters(b, "backend.filters"));
                         for key in ["namespace", "port", "kind", "group", "weight"] {
                             if let Some(value) = b.get(key).and_then(J::str) {
                                 target.push_str(&format!(" backend.{key} {value:?}"));

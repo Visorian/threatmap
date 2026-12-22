@@ -24,7 +24,8 @@ Each gateway becomes a `gateway:<name>` node with an `exposes` edge to every rou
 - Paths come from `spec.rules[].matches[].path` (`type` defaults to `PathPrefix`; a match without `path` or a rule without `matches` defaults to `PathPrefix /`).
 - Backend services come from `spec.rules[].backendRefs[].name` and must equal graph service IDs.
 - A longer `HTTPRoute` entry shadows a shorter entry only when both share hostnames and namespaces and neither restricts method, headers, query parameters, or listener (`sectionName`, `port`). Otherwise requests can bypass the longer entry and reach the shorter one, so the shorter entry still exposes its routes.
-- Exposure edges record hostnames, namespaces, listeners, method, header and query restrictions. The graph stores digests of header and query values. Changing a restriction replaces the exposure in the diff even when the gateway and route stay the same. Matching remains conservative. Filters such as `URLRewrite` are outside the model.
+- Exposure edges record hostnames, namespaces, listeners, method, header and query restrictions. The graph stores digests of header and query values. Changing a restriction replaces the exposure in the diff even when the gateway and route stay the same.
+- Each exposure also records digests of the rule and backend filters. The diff detects edits to filters such as `ExtensionRef` and `URLRewrite` without printing their values. Reordering mapping keys has no effect. List order matters. Threatmap does not simulate how filters change requests.
 
 ### Errors and size limits
 

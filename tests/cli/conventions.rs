@@ -493,6 +493,17 @@ path = "Path"
     );
     write(&repo, "go.mod", "module example.com/shop\n\ngo 1.24\n");
     for area in ["orders", "events"] {
+        // The build-ignored generator sorts before the real package. Neither its
+        // package name nor its declarations should determine the imported API.
+        write(
+            &repo,
+            &format!("{area}/gen.go"),
+            "//go:build ignore
+
+package main
+func main() {}
+",
+        );
         write(
             &repo,
             &format!("{area}/ops.go"),
@@ -528,6 +539,29 @@ func External() string { return other.Read.Path }
             "module:events/ops.go -> operation:go:events:events at events/ops.go:[4,4]",
             "module:orders/ops.go -> operation:go:orders:orders at orders/ops.go:[4,4]",
         ]
+    );
+
+    // A second module can claim the very same import path. Seeing a matching
+    // operation in only one directory does not disambiguate the import.
+    write(
+        &repo,
+        "mirror/go.mod",
+        "module example.com/shop\n\ngo 1.24\n",
+    );
+    write(
+        &repo,
+        "mirror/events/read.go",
+        "package api\nvar Read string\n",
+    );
+    commit_all(&repo, "duplicate module path");
+    let g = graph(&repo, &[]);
+    assert!(g.iter().any(|v| v["type"] == "unresolved"
+        && v["rule"] == "go.operation-use"
+        && v["file"] == "app/show.go"));
+    assert!(
+        !edges(&g, "go.operation-use")
+            .iter()
+            .any(|edge| edge.starts_with("module:app/show.go -> operation:go:events:"))
     );
 }
 
