@@ -62,8 +62,12 @@ The same run returns the impact summary, the full `diff`, the head `checks` unde
 | --- | --- | --- |
 | `pass` | 0 | No mapped boundary or modeled surface changed, and the checks passed. |
 | `review` | 1 | Review changed interfaces, policy files, mapped code or tests, or the model itself. Require approval for the exact revision in the surrounding CI system. |
-| `fail` | 1 | Resolve missing inputs or policy, skipped files, active required findings, stale or loose check exceptions, or new failures including hidden evidence. Existing required failures count too. |
+| `fail` | 1 | Resolve missing inputs or policy, skipped files, active required findings, existing exception count mismatches, counts above the approved limit, or new failures including hidden evidence. Existing required failures count too. |
 | No report | 2 | Correct the command or inputs. Keep the job blocked. |
+
+When a PR removes an accepted call, the target policy can match fewer findings than it allowed. If the count matched at the merge base, strict mode requests review. Remove or update the exception in the same PR. An existing mismatch that persists at head still fails.
+
+Strict mode blocks on skipped inputs, including oversized contracts and middleware. Threatmap can track their Git blob IDs even when it cannot read the contents.
 
 A model edit cannot approve itself. A reviewer can approve an intentional change outside Threatmap. Keep that approval separate from failures. Use `--fail-on-new` for an incremental policy that permits existing findings and reports changes for review without blocking on them.
 

@@ -31,6 +31,7 @@ const SPEC: Spec = Spec {
   Interface changes of the repository between two revisions, built from their Git blobs with
   the conventions each revision carries (or --conventions for both): edits to the conventions
   and checks files; routes and operations added, removed or changed (method, path, scopes);
+  changes to the service owning a module;
   edges added or removed, joins to the other repositories included; guards added to or removed
   from routes, or whose implementing module changed; allow-list and trust entries; contract
   copies whose content or pairing changed; unresolved sites that appeared or disappeared; and
@@ -257,6 +258,41 @@ impl Diff<'_> {
             }
         }
         out
+    }
+
+    /// A module key identifies a path. Its service can change without a single
+    /// edit to that file or its calls. Shared importers are separate runs-in edges.
+    fn module_owners(&self) -> Vec<Change> {
+        let base = &self.base.repos[0].g;
+        let owner = |n: &Node| {
+            n.service
+                .as_ref()
+                .map_or_else(|| "no service package".to_owned(), |s| format!("`{s}`"))
+        };
+        let mut changes = Vec::new();
+        for n in self.head.repos[0]
+            .g
+            .nodes
+            .iter()
+            .filter(|n| n.kind == "module")
+        {
+            if let Some(i) = base.find(&n.key)
+                && base.nodes[i].service != n.service
+            {
+                changes.push(Change::plain(
+                    "changed",
+                    format!(
+                        "module `{}` in {}, was in {}",
+                        n.cite.file,
+                        owner(n),
+                        owner(&base.nodes[i])
+                    ),
+                    Side::Head,
+                    vec![(0, n.cite.clone())],
+                ));
+            }
+        }
+        changes
     }
 
     /// Links of the diffed repository, and joins of it with the others, each join once. Contract
@@ -1413,6 +1449,11 @@ fn compare(a: &Args, model: Option<&str>) -> Result<ExitCode> {
             items: d.nodes("operation"),
         },
         Group {
+            key: "modules",
+            title: "Module ownership",
+            items: d.module_owners(),
+        },
+        Group {
             key: "edges",
             title: "Edges",
             items: d.links(),
@@ -1482,7 +1523,7 @@ fn compare(a: &Args, model: Option<&str>) -> Result<ExitCode> {
             new.iter().map(|(_, n)| n).sum(),
         )?;
         let strict = a.switch("strict");
-        fail |= strict && report.enforce(&d, &checks, &rh);
+        fail |= strict && report.enforce(&d, &checks, &rh, &unheld_before);
         if a.switch("json") {
             let mut output = serde_json::to_value(&report)?;
             if strict {

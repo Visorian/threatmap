@@ -85,6 +85,7 @@ impl Report {
         d: &Diff,
         checks: &crate::checks::Checks,
         head: &crate::flows::Report,
+        unheld_before: &BTreeMap<&str, usize>,
     ) -> bool {
         let mut reasons = Vec::new();
         if self.state == "unknown" {
@@ -119,11 +120,13 @@ impl Report {
         if failing > 0 {
             reasons.push(format!("{failing} failing checks at head"));
         }
-        if head
-            .unheld
-            .iter()
-            .any(|(a, _)| !a.id.starts_with(crate::flows::HIDDEN))
-        {
+        // Removing a previously accepted site leaves the target policy with
+        // fewer matches. The diff already flags this for review. Existing
+        // mismatches and counts above the approved limit still block.
+        if head.unheld.iter().any(|(a, n)| {
+            !a.id.starts_with(crate::flows::HIDDEN)
+                && (*n > a.count || unheld_before.contains_key(a.id.as_str()))
+        }) {
             reasons.push("stale or loose accept entries".into());
         }
         if self.new_findings > 0 {

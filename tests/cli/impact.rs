@@ -383,3 +383,156 @@ fn strict_impact_requires_a_target_model_rules_and_a_nonempty_graph() {
             .any(|r| r.as_str().unwrap().contains("no interface graph"))
     );
 }
+
+const FORBID_VAULT: &str = r#"[[rules]]
+id = "no-vault"
+kind = "forbid"
+from = ["service:plaza"]
+to = ["service:vault"]
+"#;
+
+fn strict_shop(repo: &Path) {
+    init(repo, CONVENTIONS);
+    for name in ["plaza", "vault"] {
+        service(repo, name);
+    }
+    write(repo, "services/plaza/routes/home.get.ts", HANDLER);
+    write(repo, "services/vault/routes/secret.get.ts", HANDLER);
+    write(repo, ".threatmap-checks.toml", FORBID_VAULT);
+    write(repo, MODEL, "### AC-1 Access\nCode: `lib/**`\n");
+}
+
+#[test]
+fn strict_impact_detects_a_change_in_dapr_client_options() {
+    let tmp = TempDir::new("impact-dapr");
+    let repo = tmp.path("shop");
+    strict_shop(&repo);
+    let version = |app: &str| {
+        write(
+            &repo,
+            "services/plaza/lib/client.ts",
+            &format!(
+                "export const client = axios.create({{baseURL: 'http://localhost:3500/v1.0/invoke/{app}/method'}})\n"
+            ),
+        );
+        commit_all(&repo, app)
+    };
+    let base = version("orders");
+    let head = version("vault");
+    let blocked = strict(&repo, &base, &head, 1);
+    assert_eq!(blocked["gate"]["verdict"], "fail", "{blocked}");
+    assert_eq!(blocked["checks"]["unresolved"]["count"], 1, "{blocked}");
+}
+
+#[test]
+fn strict_impact_reviews_a_module_moving_between_services_at_the_same_path() {
+    let tmp = TempDir::new("impact-owner");
+    let repo = tmp.path("shop");
+    strict_shop(&repo);
+    service(&repo, "worker");
+    let job = "services/worker/lib/job.ts";
+    write(
+        &repo,
+        job,
+        "export const run = () => callService('vault', '/secret')\n",
+    );
+    let base = commit_all(&repo, "worker owns job");
+    write(
+        &repo,
+        "services/worker/service.ts",
+        "export const SERVICE_NAME = 'payments'\n",
+    );
+    let head = commit_all(&repo, "rename service only");
+    let review = strict(&repo, &base, &head, 1);
+    assert_eq!(review["gate"]["verdict"], "review", "{review}");
+    let changed = &review["diff"]["modules"][0];
+    assert_eq!(changed["change"], "changed", "{review}");
+    assert_eq!(changed["cites"][0]["path"], job);
+    for owner in ["worker", "payments"] {
+        assert!(
+            changed["what"].as_str().unwrap().contains(owner),
+            "{changed}"
+        );
+    }
+    assert_eq!(review["newFindings"], 0);
+}
+
+#[test]
+fn strict_impact_reviews_removing_an_accepted_call_and_its_exception() {
+    let tmp = TempDir::new("impact-cleanup");
+    let repo = tmp.path("shop");
+    strict_shop(&repo);
+    let path = "services/plaza/routes/home.get.ts";
+    let policy = ".threatmap-checks.toml";
+    write(&repo, path, &super::checks::calling("vault", "/secret"));
+    commit_all(&repo, "one finding");
+    let (_, findings) = super::checks::report(&["--repo", repo.to_str().unwrap()]);
+    let id = findings["rules"]["items"][0]["id"].as_str().unwrap();
+    let accepted = format!("{FORBID_VAULT}\n[[accept]]\nid = \"{id}\"\nreason = \"migration\"\n");
+    write(&repo, policy, &accepted);
+    let base = commit_all(&repo, "accept the call");
+    write(&repo, path, HANDLER);
+    write(&repo, policy, FORBID_VAULT);
+    let fixed = commit_all(&repo, "remove the call and its exception");
+    let review = strict(&repo, &base, &fixed, 1);
+    assert_eq!(review["gate"]["verdict"], "review", "{review}");
+    assert_eq!(review["newFindings"], 0);
+    assert!(
+        review["diff"]["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|f| f["change"] == "stale")
+    );
+    // An unrelated PR cannot clear a mismatch inherited from its target.
+    write(&repo, policy, &accepted);
+    let stale = commit_all(&repo, "old exception on target");
+    write(&repo, "README", "unmapped documentation");
+    let docs = commit_all(&repo, "docs");
+    let blocked = strict(&repo, &stale, &docs, 1);
+    assert_eq!(blocked["gate"]["verdict"], "fail", "{blocked}");
+    assert_eq!(blocked["state"], "none");
+}
+
+#[test]
+fn strict_impact_reviews_rule_and_backend_filters_without_printing_values() {
+    let tmp = TempDir::new("impact-filters");
+    let repo = tmp.path("shop");
+    strict_shop(&repo);
+    let route = r#"kind: HTTPRoute
+spec:
+  parentRefs: [{name: ingress}]
+  rules:
+    - filters:
+        - type: ExtensionRef
+          extensionRef: {group: example.test, kind: Access, name: session}
+      backendRefs:
+        - name: plaza
+          filters:
+            - type: RequestHeaderModifier
+              requestHeaderModifier: {set: [{name: X-Key, value: private-value}]}
+"#;
+    let version = |yaml: &str| {
+        write(&repo, "deploy.yaml", yaml);
+        commit_all(&repo, "edit HTTPRoute")
+    };
+    let base = version(route);
+    let reordered =
+        version(&route.replace("kind: Access, name: session", "name: session, kind: Access"));
+    assert_eq!(
+        strict(&repo, &base, &reordered, 0)["gate"]["verdict"],
+        "pass"
+    );
+    let start = route.find("filters:").unwrap();
+    let end = route.find("backendRefs:").unwrap();
+    let no_auth = version(&route.replace(&route[start..end], ""));
+    let changed_backend = version(&route.replace("private-value", "other-value"));
+    for head in [no_auth, changed_backend] {
+        let report = strict(&repo, &base, &head, 1);
+        assert_eq!(report["gate"]["verdict"], "review", "{report}");
+        assert_eq!(report["changes"]["edges"], 2, "{report}");
+        for secret in ["private-value", "other-value"] {
+            assert!(!report.to_string().contains(secret));
+        }
+    }
+}
