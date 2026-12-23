@@ -2083,3 +2083,46 @@ fn a_module_passing_on_a_member_of_an_uncertain_load_pins_its_importers() {
         "these left the entry holding: {missed:?}"
     );
 }
+
+#[test]
+fn a_component_holding_each_typescript_form_is_proven() {
+    let tmp = TempDir::new("evidence-syntax");
+    let mut files: Vec<(String, String)> = super::syntax::FORMS
+        .iter()
+        .map(|(name, form)| (*name, format!("{form}\n")))
+        // A tag is called with its template, type arguments or not.
+        .chain([("tag", "send<Row>`vault`\n".to_string())])
+        .map(|(name, form)| {
+            (
+                format!("services/plaza/components/{name}.tsx"),
+                format!("{IMPORT}\n{form}export const Panel = () => <a onClick={{() => send('vault', '/secret')}} />\n"),
+            )
+        })
+        .collect();
+    files.sort_unstable();
+    let extra: Vec<(&str, &str)> = files.iter().map(|(f, c)| (&**f, &**c)).collect();
+    let (repo, base, _, checks) = pinned_on(&tmp, &[CALLERS], &extra);
+    let (_, out) = evidence(&format!("{}@{base}", p(&repo)), &checks, &[]);
+    let components: Vec<&str> = out.lines().filter(|l| l.contains(".tsx")).collect();
+    let proven: Vec<String> = files
+        .iter()
+        .map(|(file, _)| {
+            let calls = if file.ends_with("/tag.tsx") {
+                "2 references at lines 2, 3"
+            } else {
+                "1 reference at line 3"
+            };
+            format!("#   {file} shape: {calls}")
+        })
+        .collect();
+    assert_eq!(components, proven, "{out}");
+    let tag = "services/plaza/components/tag.tsx";
+    let plain = files
+        .iter()
+        .find(|(f, _)| f == tag)
+        .unwrap()
+        .1
+        .replace("<Row>", "");
+    let rev = change(&repo, &base, &[(tag, &plain)]);
+    holds(&repo, &rev, &checks);
+}

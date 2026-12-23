@@ -60,6 +60,8 @@ mod report;
 mod routing;
 #[path = "cli/saved_graphs.rs"]
 mod saved_graphs;
+#[path = "cli/syntax.rs"]
+mod syntax;
 #[path = "cli/topology.rs"]
 mod topology;
 #[path = "cli/zones.rs"]

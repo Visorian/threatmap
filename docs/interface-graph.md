@@ -88,7 +88,7 @@ An archive or a directory does not record the commits of submodules. Write both 
 
 ### Input coverage
 
-Rebuild snapshots and republish portable graphs for graph rules v14. The graph header and each entry in `flows --json`'s `repos` include `coverage`. The diff JSON includes repository lists for both revisions under `coverage.base` and `coverage.head`.
+Rebuild snapshots and republish portable graphs for graph rules v15. The graph header and each entry in `flows --json`'s `repos` include `coverage`. The diff JSON includes repository lists for both revisions under `coverage.base` and `coverage.head`.
 
 - `tracked` counts regular Git blobs. Symlinks and submodules are outside that count.
 - `selected` counts paths chosen by the graph rules. `read` counts the selected files whose contents were read.

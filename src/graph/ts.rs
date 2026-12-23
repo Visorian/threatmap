@@ -1376,7 +1376,8 @@ impl<'m> Ctx<'m> {
                         };
                     }
                 }
-                (None, Some(s)) => {
+                // `export type *` passes on no value.
+                (None, Some(s)) if !marked_type(st) => {
                     if let Some(t) = self.resolve_module(m, s) {
                         match self.export(t, name, d, hops + 1) {
                             Val::Unknown => {}
@@ -3707,12 +3708,13 @@ enum Def {
 }
 
 /// What a module exports: by name, the first statement exporting a name deciding it unless it
-/// exports a type and a later one a value of that name, and the modules `export *` re-exports,
-/// in order.
+/// exports a type and a later one a value of that name, and the modules `export *` and
+/// `export type *` re-export, in order.
 #[derive(Default)]
 struct Exports {
     names: HashMap<String, Export>,
     stars: Vec<usize>,
+    type_stars: Vec<usize>,
 }
 
 impl Exports {
@@ -3929,7 +3931,8 @@ impl ImportScope<'_, '_> {
             if st.kind() != "export_statement" {
                 continue;
             }
-            // `export type { ... }`, with or without a source, exports types alone.
+            // `export type { ... }`, with or without a source, and `export type *` export
+            // types alone.
             let typed = marked_type(st);
             let mut c = st.walk();
             let ty = |d: TsNode| {
@@ -4027,9 +4030,15 @@ impl ImportScope<'_, '_> {
                     {
                         Some(ns) => {
                             if let Some(n) = kids(ns).first() {
-                                out.add(text(*n), Export::Whole(target));
+                                let export = if typed {
+                                    Export::Type
+                                } else {
+                                    Export::Whole(target)
+                                };
+                                out.add(text(*n), export);
                             }
                         }
+                        None if typed => out.type_stars.extend(target),
                         None => out.stars.extend(target),
                     }
                 }
@@ -4057,12 +4066,17 @@ impl ImportScope<'_, '_> {
             },
             Some(Export::From(None, _)) => Def::Unknown,
             Some(Export::Whole(target)) => target.map_or(Def::Unknown, |t| Def::Module(t, true)),
-            None => exports
-                .stars
-                .iter()
-                .map(|&s| self.defining(s, name, seen))
-                .find(|d| *d != Def::Unknown)
-                .unwrap_or(Def::Unknown),
+            None => {
+                let mut among = |stars: &[usize]| {
+                    stars
+                        .iter()
+                        .map(|&s| self.defining(s, name, seen))
+                        .find(|d| *d != Def::Unknown)
+                };
+                among(&exports.stars)
+                    .or_else(|| among(&exports.type_stars).map(|_| Def::Type))
+                    .unwrap_or(Def::Unknown)
+            }
         }
     }
 
