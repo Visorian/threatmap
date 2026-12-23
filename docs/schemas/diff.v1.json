@@ -17,6 +17,14 @@
       "$ref": "common.v1.json#/$defs/revision"
     },
     "head": { "$ref": "common.v1.json#/$defs/revision" },
+    "merge_base_verified": {
+      "description": "Present for saved graphs. The caller chose the base, and nothing shows that it is the merge base.",
+      "const": false
+    },
+    "hidden_unknown": {
+      "description": "Present when the conventions of two saved graphs differ and no graph shows what the edit hides. hidden is then empty.",
+      "const": true
+    },
     "joined": {
       "type": "array",
       "items": {

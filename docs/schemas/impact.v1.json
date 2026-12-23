@@ -17,6 +17,19 @@
     },
     "mergeBase": { "$ref": "common.v1.json#/$defs/revision" },
     "head": { "$ref": "common.v1.json#/$defs/revision" },
+    "mergeBaseVerified": {
+      "description": "Present for saved graphs. The caller chose the base, and nothing shows that it is the merge base.",
+      "const": false
+    },
+    "revisionSources": {
+      "description": "What vouches for the commit of each saved graph. Present for saved graphs.",
+      "type": "object",
+      "required": ["mergeBase", "head"],
+      "properties": {
+        "mergeBase": { "$ref": "common.v1.json#/$defs/revision_source" },
+        "head": { "$ref": "common.v1.json#/$defs/revision_source" }
+      }
+    },
     "threatModel": { "type": "string" },
     "externalModel": {
       "description": "Present with --external-model.",
@@ -36,6 +49,10 @@
       "additionalProperties": { "$ref": "common.v1.json#/$defs/count" }
     },
     "newFindings": { "$ref": "common.v1.json#/$defs/count" },
+    "hiddenUnknown": {
+      "description": "Present when the conventions of two saved graphs differ and no graph shows what the edit hides.",
+      "const": true
+    },
     "gate": {
       "description": "Present with --strict and in reports.",
       "type": "object",

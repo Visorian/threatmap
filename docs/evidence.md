@@ -83,7 +83,7 @@ Pin affected files directly with `file:` when any of these apply.
 
 ## Evaluation and sources
 
-Digests require Git blobs and syntax trees, so only `--repo`, `--archive` and `--tree` sources compute them. `--db` workspaces and `--graph` files store no blobs or ASTs, so accept entries with `evidence` fail closed against them and report that evidence cannot be checked there.
+Digests require Git blobs and syntax trees, so only `--repo`, `--archive` and `--tree` sources compute them. A `--graph` file written with [`--comparison`](interface-graph.md#comparison-inputs) holds the digests its policy asked for. `--db` workspaces and other `--graph` files hold none. An accept entry whose digest is not available holds no findings, and the output says that the evidence cannot be checked or was not collected.
 
 When a digest differs or a selector matches nothing at the checked revision, the accept entry holds no findings. Every finding it names stays `active`, reports which evidence changed under `not_accepted` (in text output, `not accepted (...)`), and fails as unaccepted. The entry still counts its named findings, so it is not marked stale. `--baseline` never masks a finding that the baseline listed as accepted, so neither a lapsed entry nor a deleted one falls back into the baseline.
 

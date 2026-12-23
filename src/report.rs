@@ -3,15 +3,16 @@
 
 use crate::checks::Checks;
 use crate::files::Files;
-use crate::flows::{Repo, World, parse_db};
+use crate::flows::{Repo, World};
 use crate::graph::skip;
 use crate::model::{Review, Selection};
-use crate::sources::{self, Load, Source, split_rev};
+use crate::sources::{self, Load, Source};
 use crate::topology::{self, Topology};
 use crate::util::{Args, Spec};
 use crate::{diff, evidence};
 use anyhow::{Result, ensure};
 use serde_json::{Value, json};
+use std::collections::BTreeSet;
 use std::path::Path;
 
 /// The program that wrote a document, and the graph files it reads.
@@ -37,6 +38,9 @@ const SPEC: Spec = Spec {
                         [--graph-out <file>]
        threatmap report --repo [<name>=]<checkout> --base <target> [--head HEAD]
                         [--db|--graph [<name>=]<value> ...] [the options above]
+       threatmap report --base-graph <file> --head-graph <file> --external-model <path>
+                        [--hidden-graph <file>] [--target <sha> --target-checks <file>]
+                        [--checks <file>] [--db|--graph [<name>=]<value> ...]
   Prints one JSON document with the inputs and their digests, the coverage, the findings of
   `flows --check` and the review of the threat model. Repositories are --repo, --archive,
   --tree, --db and --graph values as in `flows`. The model comes from the first of them that has
@@ -45,6 +49,8 @@ const SPEC: Spec = Spec {
   With --base it holds what `impact --strict --json` prints: the diff between the merge base and
   head, the checks at head, the impact and the gate verdict. The checks and the model come from
   the target.
+  With --base-graph and --head-graph it holds the same for two files `graph --comparison --out`
+  wrote, without a checkout, as `impact --help` describes.
   `gaps` lists what the report could not cover, such as a missing model or skipped files.
   --topology adds the comparison of a declared topology to the checks, as `flows --check` does,
   at head with --base.
@@ -65,6 +71,11 @@ const SPEC: Spec = Spec {
         "checks",
         "topology",
         "graph-out",
+        "base-graph",
+        "head-graph",
+        "hidden-graph",
+        "target",
+        "target-checks",
     ],
     switches: &["strip-root"],
     positional: 0,
@@ -77,9 +88,16 @@ struct Parts {
     gaps: Vec<Value>,
 }
 
-/// Where the model is read: the files, the commit, and the revision as it was given.
+/// Where a model finds the paths it maps, and a repository its own model.
+enum Origin<'a> {
+    Files(&'a Files),
+    /// The paths a saved graph holds, when it is one of the subject's commit.
+    Saved(Option<&'a BTreeSet<String>>),
+}
+
+/// The commit the model is reviewed for, and the revision as it was given.
 struct Subject<'a> {
-    files: &'a Files,
+    origin: Origin<'a>,
     name: &'a str,
     sha: &'a str,
     rev: &'a str,
@@ -145,16 +163,22 @@ impl Parts {
             .zip(&checks.digests)
             .map(|(source, sha256)| json!({"source": source, "sha256": sha256}))
             .collect();
-        let committed = match model {
-            Selection::Repository(path) => subject.map(|s| {
-                json!({
-                    "path": path,
-                    "repo": s.name,
-                    "revision": s.sha,
-                    "object": s.files.object(s.sha, path).ok().flatten(),
-                })
-            }),
-            Selection::External(_) => None,
+        let committed = match (model, subject) {
+            (
+                Selection::Repository(path),
+                Some(Subject {
+                    origin: Origin::Files(files),
+                    name,
+                    sha,
+                    ..
+                }),
+            ) => Some(json!({
+                "path": path,
+                "repo": name,
+                "revision": sha,
+                "object": files.object(sha, path).ok().flatten(),
+            })),
+            _ => None,
         };
         let mut inputs = json!({"repos": inputs, "checks": files, "threat_model": committed});
         if let Some(origin) = model.origin() {
@@ -180,24 +204,47 @@ impl Parts {
         let path = match model {
             Selection::Repository(path) => path,
             Selection::External(local) => {
-                if subject.is_none() {
-                    self.gap(
-                        "mappings_unchecked",
-                        "no --repo, --archive or --tree: a saved graph does not hold the paths the model maps",
-                    );
-                }
-                let commit = subject.map(|s| (s.files, s.sha, s.rev));
-                return Review::external(local, commit, rules).map(Some);
+                let tree;
+                let paths: Option<BTreeSet<&str>> = match subject.map(|s| (&s.origin, s.sha)) {
+                    Some((Origin::Files(files), sha)) => {
+                        tree = files.paths(sha)?;
+                        Some(tree.split_terminator('\0').collect())
+                    }
+                    Some((Origin::Saved(paths), sha)) => {
+                        if paths.is_none() {
+                            self.gap(
+                                "mappings_unchecked",
+                                format!("no graph holds the paths tracked at the target {sha}"),
+                            );
+                        }
+                        paths.map(|p| p.iter().map(String::as_str).collect())
+                    }
+                    None => {
+                        self.gap(
+                            "mappings_unchecked",
+                            "no --repo, --archive or --tree: a saved graph does not hold the paths the model maps",
+                        );
+                        None
+                    }
+                };
+                let tracked = subject.map(|s| s.rev).zip(paths.as_ref());
+                return Ok(Some(Review::external(local, tracked, rules)));
             }
         };
-        let Some(s) = subject else {
+        let Some(
+            s @ Subject {
+                origin: Origin::Files(files),
+                ..
+            },
+        ) = subject
+        else {
             self.gap(
                 "model_unavailable",
                 "no --repo, --archive or --tree: a saved graph holds neither a model nor the paths it maps",
             );
             return Ok(None);
         };
-        match Review::at(s.files, (s.sha, s.rev), path, rules) {
+        match Review::at(files, (s.sha, s.rev), path, rules) {
             Ok(Some(review)) => return Ok(Some(review)),
             Ok(None) => self.gap(
                 "model_missing",
@@ -220,9 +267,16 @@ impl Parts {
     }
 
     /// The accept entries whose evidence no graph of the run can check.
-    fn evidence(&mut self, w: &World, checks: &Checks) {
-        for what in evidence::unavailable(&w.repos, checks) {
-            self.gap("evidence_unavailable", what);
+    fn evidence(&mut self, worlds: &[&World], checks: &Checks) {
+        // A joined repository is in both worlds of a comparison.
+        let mut seen = BTreeSet::new();
+        for what in worlds
+            .iter()
+            .flat_map(|w| evidence::unavailable(&w.repos, checks))
+        {
+            if seen.insert(what.clone()) {
+                self.gap("evidence_unavailable", what);
+            }
         }
     }
 }
@@ -233,36 +287,60 @@ pub fn run(raw: &[String]) -> Result<()> {
     };
     let model = Selection::parse(&a)?;
     let graph_out = |r: &Repo| match a.opt("graph-out") {
-        Some(out) => {
-            let revision = (&r.revision[..], r.revision_source);
-            sources::write(Path::new(out), &r.name, revision, &r.conventions, &r.g)
-        }
+        Some(out) => sources::write(
+            Path::new(out),
+            &r.name,
+            (&r.revision, r.revision_source),
+            &r.conventions,
+            &r.g,
+            None,
+        ),
         None => Ok(()),
     };
     let topology = a.opt("topology").map(Topology::load).transpose()?;
     let mut parts = Parts::default();
-    if let Some(target) = a.opt("base") {
+    let saved = diff::saved::requested(&a);
+    if a.opt("base").is_some() || saved {
         ensure!(
             a.ordered(&["archive", "tree"]).is_empty(),
-            "--base compares revisions of a --repo; --archive and --tree hold one commit"
+            "--base compares revisions of a --repo; --archive and --tree hold one commit. \
+             Save a graph of each with `graph --comparison --out` and compare those"
+        );
+        ensure!(
+            !saved || a.opt("graph-out").is_none(),
+            "--graph-out writes the graph of a --repo, and this run has none"
         );
         let c = diff::compare(&a, true)?;
         let head = &c.head.repos[0];
-        let files = Files::git(split_rev(parse_db(a.req("repo")?).1).0);
         let subject = Subject {
-            files: &files,
+            origin: match &c.input {
+                diff::Input::Checkout(files) => Origin::Files(files),
+                diff::Input::Graphs { target_paths, .. } => Origin::Saved(target_paths.as_ref()),
+            },
             name: &head.name,
             sha: &c.target,
-            rev: target,
+            rev: a.opt("base").unwrap_or(&c.target),
         };
         let sides = c.sides();
         parts.inputs(&model, &sides, &c.checks, Some(&subject))?;
-        parts.evidence(&c.head, &c.checks);
+        parts.evidence(&[&c.base, &c.head], &c.checks);
+        if c.hidden_unknown {
+            parts.gap(
+                "hidden_unknown",
+                "the conventions differ, and no graph of head built with base's shows what the \
+                 edit hides",
+            );
+        }
         parts.doc["inputs"]["revisions"] = json!({
             "target": c.target,
             "merge_base": sides[0].1.revision,
             "head": head.revision,
         });
+        if let diff::Input::Graphs { hidden_sha256, .. } = &c.input {
+            let inputs = &mut parts.doc["inputs"];
+            inputs["revisions"]["merge_base_verified"] = json!(false);
+            inputs["hidden_graph_sha256"] = json!(hidden_sha256);
+        }
         let (impact, _) = c.impact(&model, true)?;
         parts.doc.insert("impact".into(), impact.json()?);
         parts.doc.insert("diff".into(), c.diff_json());
@@ -288,14 +366,14 @@ pub fn run(raw: &[String]) -> Result<()> {
         let w = World::new(repos);
         let findings = w.consistency(&checks)?;
         let subject = first.map(|(i, files, rev)| Subject {
-            files,
+            origin: Origin::Files(files),
             name: &w.repos[i].name,
             sha: &w.repos[i].revision,
             rev,
         });
         let repos: Vec<_> = w.repos.iter().map(|r| ("head", r)).collect();
         parts.inputs(&model, &repos, &checks, subject.as_ref())?;
-        parts.evidence(&w, &checks);
+        parts.evidence(&[&w], &checks);
         parts
             .doc
             .insert("checks".into(), w.report_json(&findings, false));

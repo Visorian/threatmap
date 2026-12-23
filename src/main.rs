@@ -52,8 +52,9 @@ const USAGE: &str = "usage:
   threatmap mcp --db <workspace>   (MCP server on stdio; `threatmap mcp --help` shows how to register it)
   threatmap replay --db <workspace> --queries <queries.jsonl> --vectors <queries.bin> [--budget 2000]
   threatmap flows <--db|--repo|--archive|--tree|--graph ...> [--from <selector>] [--to <selector>] [--check [--checks <file>] [--baseline <report>] [--topology <file>]] [--json]
-  threatmap graph <--repo [<name>=]<checkout>[@<rev>]|--archive <file>@<commit>|--tree <directory>@<commit>> [--conventions <file>] [--out <file>]   (interface graph of a revision)
+  threatmap graph <--repo [<name>=]<checkout>[@<rev>]|--archive <file>@<commit>|--tree <directory>@<commit>> [--conventions <file>] [--out <file> [--comparison]]   (interface graph of a revision)
   threatmap diff --repo [<name>=]<checkout> --base <rev> [--head HEAD] [--checks <file>] [--db|--graph ...] [--json] [--fail-on-new]
+  threatmap diff --base-graph <file> --head-graph <file> [--hidden-graph <file>] [--checks <file>] [--db|--graph ...] [--json] [--fail-on-new]   (saved graphs, no checkout; `impact` and `report` take them too)
   threatmap init --repo <checkout> [--out <directory>]
   threatmap model [--threat-model <path>] [--sync] [--repo <checkout>|--archive <file>@<commit>|--tree <directory>@<commit>] [--checks <file>] [--json]
   threatmap diagram --repo [<name>=]<checkout> [--base <rev>] [--head HEAD] [--threat-model|--external-model <path>] [--topology <file>] --out <directory|file.svg|file.html> [--canvas <canvas.js>]

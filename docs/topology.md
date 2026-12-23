@@ -66,4 +66,4 @@ A connection that declares `protocol` or `port` never matches. Threatmap keeps b
 
 `complete` is `false` when a repository has skipped files or no interface graph. `gaps` then says which, and every group may miss relationships.
 
-With `report --base`, the comparison covers head. In a diagram, the file applies to both revisions.
+With `report --base` or two saved graphs, the comparison covers head. In a diagram, the file applies to both revisions.

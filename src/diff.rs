@@ -12,6 +12,7 @@
 use crate::checkout::{GraphFiles, graph_with};
 use crate::checks::{self, Checks, State};
 use crate::conventions::{self, Loaded};
+use crate::evidence;
 use crate::files::Files;
 use crate::flows::{Contract, HIDDEN, Item, Link, R, Repo, Report, Section, World, parse_db};
 use crate::graph::guard::implementations;
@@ -25,11 +26,14 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::process::ExitCode;
 
 pub mod impact;
+pub(crate) mod saved;
 
 const SPEC: Spec = Spec {
     usage: "usage: threatmap diff --repo [<name>=]<checkout> --base <rev> [--head HEAD]
                       [--conventions <file>] [--checks <file>] [--db|--graph [<name>=]<value> ...]
                       [--json] [--fail-on-new] [--max-chars 60000]
+       threatmap diff --base-graph <file> --head-graph <file> [--hidden-graph <file>]
+                      [--checks <file>] [--db|--graph ...] [--json] [--fail-on-new]
   Interface changes of the repository between two revisions, built from their Git blobs with
   the conventions each revision carries (or --conventions for both): edits to the conventions
   and checks files; routes and operations added, removed or changed (method, path, scopes);
@@ -49,6 +53,9 @@ const SPEC: Spec = Spec {
   comment or a reviewer's context, at most 25 items a group and --max-chars characters in all
   (GitHub takes 65536 in a comment), cut at a line with a note; --json prints every item with
   full citations.
+  --base-graph and --head-graph compare two files `graph --comparison --out` wrote, without a
+  checkout. When their conventions differ, --hidden-graph names a graph of head built with base's
+  conventions; without it the evidence the edit hides is unknown, and --fail-on-new exits 1.
   Exit status: 0, also when there are changes or findings; with --fail-on-new, 1 when head has
   a failing check finding base lacks (in any section, unresolved sites, contracts and rules
   included) or the conventions edit hides evidence, unless base's checks accept it; 2 on any
@@ -62,6 +69,9 @@ const SPEC: Spec = Spec {
         "db",
         "graph",
         "max-chars",
+        "base-graph",
+        "head-graph",
+        "hidden-graph",
     ],
     switches: &["json", "fail-on-new"],
     positional: 0,
@@ -749,7 +759,7 @@ fn checks_edit(base: &Checks, head: &Checks) -> Vec<String> {
             out.push(format!("accept `{}` changed", a.id));
         }
         // What changed in its evidence, by selector as written.
-        let sel = |e: &[crate::evidence::Evidence]| -> BTreeMap<String, String> {
+        let sel = |e: &[evidence::Evidence]| -> BTreeMap<String, String> {
             e.iter()
                 .map(|e| (e.text.clone(), e.recorded.clone()))
                 .collect()
@@ -822,7 +832,7 @@ fn file_edits(
     (checks_at, conventions_at): (&Edit, &Edit),
     (base, head): (&str, &str),
     checks_file: Option<&str>,
-    conventions_file: Option<&str>,
+    conventions_note: &str,
 ) -> Result<Vec<Change>> {
     let mut out = Vec::new();
     let change = |(b, h): &Edit| match (b, h) {
@@ -875,18 +885,7 @@ fn file_edits(
         ));
     }
     if let Some(e) = file_edit(conventions_at) {
-        let what = if conventions_file.is_some() {
-            format!(
-                "`{}`; --conventions replaces it at both revisions",
-                conventions::FILE
-            )
-        } else {
-            format!(
-                "`{}`; head is also read with base's conventions, and what only they find is \
-                 listed as hidden evidence",
-                conventions::FILE
-            )
-        };
+        let what = format!("`{}`; {conventions_note}", conventions::FILE);
         out.push(Change::plain(
             change(&e),
             what,
@@ -1066,11 +1065,16 @@ fn md_tags(i: &Item) -> String {
     out
 }
 
-fn markdown(d: &Diff, groups: &[Group], new: &[(&str, usize)], checks: &[String]) -> String {
+fn markdown(c: &Comparison) -> String {
+    let (d, groups, new, checks) = (&c.diff(), &c.groups, &c.new, &c.checks.origins);
     let (b, h) = (&d.base.repos[0], &d.head.repos[0]);
     let mut out = format!(
-        "### Interface changes in `{}`\n\nbase `{}` → head `{}`",
-        b.name, b.revision, h.revision
+        "### Interface changes in `{}`\n\nbase `{}`{} → head `{}`{}",
+        b.name,
+        b.revision,
+        b.revision_source.note(),
+        h.revision,
+        h.revision_source.note()
     );
     let joined: Vec<String> = d.head.repos[1..]
         .iter()
@@ -1097,7 +1101,16 @@ fn markdown(d: &Diff, groups: &[Group], new: &[(&str, usize)], checks: &[String]
                 .join(", ")
         ));
     }
+    if c.is_saved() {
+        out.push_str(" The revisions were read from saved graphs. The caller chose the base.");
+    }
     out.push('\n');
+    if c.hidden_unknown {
+        out.push_str(
+            "\nThe conventions differ. What the edit hides is unknown, because no graph of head \
+             built with base's conventions was given.\n",
+        );
+    }
     if groups.iter().all(|g| g.items.is_empty()) {
         out.push_str("\nNo interface changes.\n");
         return out;
@@ -1201,10 +1214,13 @@ fn to_json(d: &Diff, groups: &[Group], new: &[(&str, usize)], checks: &[String])
 
 /// Two revisions of a repository with the changes between them, judged by one policy.
 pub(crate) struct Comparison {
-    checkout: String,
-    /// The commit `--base` names. `impact` compares its merge base with head.
+    pub(crate) input: Input,
+    changed: Vec<String>,
+    /// Whether the conventions differ and no graph shows what that hides at head.
+    pub(crate) hidden_unknown: bool,
+    /// The commit whose policy judges the revisions. `impact` compares its merge base with head.
     pub(crate) target: String,
-    base: World,
+    pub(crate) base: World,
     pub(crate) head: World,
     pub(crate) checks: Checks,
     findings: Report,
@@ -1228,7 +1244,24 @@ impl Comparison {
     }
 
     pub(crate) fn diff_json(&self) -> Value {
-        to_json(&self.diff(), &self.groups, &self.new, &self.checks.origins)
+        let mut out = to_json(&self.diff(), &self.groups, &self.new, &self.checks.origins);
+        if self.is_saved() {
+            out["merge_base_verified"] = json!(false);
+        }
+        if self.hidden_unknown {
+            out["hidden_unknown"] = json!(true);
+        }
+        out
+    }
+
+    /// Whether the revisions come from saved graphs, whose base only the caller vouches for.
+    pub(crate) fn is_saved(&self) -> bool {
+        matches!(self.input, Input::Graphs { .. })
+    }
+
+    /// Whether `--fail-on-new` fails. Hidden evidence that is unknown may be new.
+    fn new_or_unknown(&self) -> bool {
+        self.hidden_unknown || !self.new.is_empty()
     }
 
     pub(crate) fn checks_json(&self) -> Value {
@@ -1240,8 +1273,7 @@ impl Comparison {
     pub(crate) fn impact(&self, model: &Selection, strict: bool) -> Result<(impact::Report, bool)> {
         let d = self.diff();
         let new = self.new.iter().map(|(_, n)| n).sum();
-        let mut report =
-            impact::report(&self.checkout, model, &self.target, &d, &self.groups, new)?;
+        let mut report = impact::report(self, model, new)?;
         let policy_edit = self.policy_edit.as_ref().map(|(b, h)| (b, h));
         let blocks = strict && report.enforce(&d, &self.checks, &self.findings, policy_edit);
         Ok((report, blocks))
@@ -1260,21 +1292,55 @@ pub fn run(raw: &[String]) -> Result<ExitCode> {
     if a.switch("json") {
         println!("{}", serde_json::to_string_pretty(&c.diff_json())?);
     } else {
-        print!(
-            "{}",
-            truncate(
-                markdown(&c.diff(), &c.groups, &c.new, &c.checks.origins),
-                max_chars
-            )
-        );
+        print!("{}", truncate(markdown(&c), max_chars));
     }
-    let fail = a.switch("fail-on-new") && !c.new.is_empty();
+    let fail = a.switch("fail-on-new") && c.new_or_unknown();
     Ok(ExitCode::from(u8::from(fail)))
 }
 
-/// Compares head with `--base`, or with `impact` with the merge base of the two under the policy
-/// `--base` carries.
-pub(crate) fn compare(a: &Args, impact: bool) -> Result<Comparison> {
+/// The repositories `--db` and `--graph` join to the compared one, `name`.
+fn joined(a: &Args, name: &str) -> Result<Vec<Repo>> {
+    let others = sources::parse_of(a, &["db", "graph"])?;
+    if others.iter().any(|o| o.name == name) {
+        bail!("two repositories are named {name:?}; name them with <name>=<value>");
+    }
+    Ok(sources::load(&others, sources::Load::Links)?.0)
+}
+
+/// The identity of the conventions a graph was built with, whichever file gave them.
+fn conventions_blob(r: &Repo) -> Option<&str> {
+    r.conventions.as_ref().map(|(_, blob)| blob.as_str())
+}
+
+/// What a comparison was read from.
+pub(crate) enum Input {
+    Checkout(Files),
+    Graphs {
+        /// The paths the target tracks, unless it is another commit than the base graph's.
+        target_paths: Option<BTreeSet<String>>,
+        /// The digest of the graph the hidden evidence was read from.
+        hidden_sha256: Option<String>,
+    },
+}
+
+/// The two revisions and the policy that judges them, as read.
+struct Read {
+    input: Input,
+    target: String,
+    base: Repo,
+    head: Repo,
+    /// Head read with base's conventions, when head's differ.
+    hidden: Option<Repo>,
+    others: Vec<Repo>,
+    checks: Checks,
+    checks_at: Edit,
+    conventions_at: Edit,
+    /// The paths that differ between the revisions, read for `impact` alone.
+    changed: Vec<String>,
+}
+
+/// Reads the revisions from Git blobs: `--base`, or with `impact` its merge base with head.
+fn read_checkout(a: &Args, impact: bool) -> Result<Read> {
     let [spec] = a.all("repo")[..] else {
         bail!("give the repository to compare as one --repo; join others with --db or --graph");
     };
@@ -1323,11 +1389,7 @@ pub(crate) fn compare(a: &Args, impact: bool) -> Result<Comparison> {
         || base_conv.conv.name.clone().unwrap_or_else(|| dir.clone()),
         str::to_string,
     );
-    let others = sources::parse_of(a, &["db", "graph"])?;
-    if others.iter().any(|o| o.name == name) {
-        bail!("two repositories are named {name:?}; name them with <name>=<value>");
-    }
-    let (others, _) = sources::load(&others, sources::Load::Links)?;
+    let others = joined(a, &name)?;
     let checks = match a.opt("checks") {
         Some(f) => checks::load_file(f)?,
         None => if target == base_sha {
@@ -1340,14 +1402,10 @@ pub(crate) fn compare(a: &Args, impact: bool) -> Result<Comparison> {
     };
     // The evidence selectors of the checks that name the diffed repository, which a selector
     // without a prefix in a --checks file names too.
-    let selectors: Vec<_> = crate::evidence::wanted(&checks, Some(&name))
-        .remove(&name)
-        .unwrap_or_default()
-        .into_iter()
-        .collect();
+    let selectors = evidence::wanted_in(&checks, &name);
     // Each revision reuses the files the one before read as they are, with their trees.
     let mut kept = GraphFiles::default();
-    let mut world = |sha: &str, loaded: &Loaded, what: &str| -> Result<World> {
+    let mut graph = |sha: &str, loaded: &Loaded, what: &str| -> Result<Repo> {
         let (g, digests) = graph_with(
             &files,
             sha,
@@ -1358,7 +1416,7 @@ pub(crate) fn compare(a: &Args, impact: bool) -> Result<Comparison> {
             &selectors,
         )?;
         eprintln!("{name} {what}: conventions {}", loaded.describe());
-        let mut repos = vec![Repo {
+        Ok(Repo {
             name: name.clone(),
             revision: sha.to_string(),
             revision_source: files.revision_source(),
@@ -1367,24 +1425,82 @@ pub(crate) fn compare(a: &Args, impact: bool) -> Result<Comparison> {
             graph_sha256: None,
             checks: None,
             evidence: Some(digests),
-        }];
-        repos.extend(others.iter().cloned());
-        Ok(World::new(repos))
+        })
     };
-    let base = world(&base_sha, &base_conv, "base")?;
-    let head = world(&head_sha, &head_conv, "head")?;
-    let blob = |l: &Loaded| l.source.as_ref().map(|(_, b)| b.clone());
-    let head_by_base = if blob(&base_conv) == blob(&head_conv) {
+    let base = graph(&base_sha, &base_conv, "base")?;
+    let head = graph(&head_sha, &head_conv, "head")?;
+    let hidden = if conventions_blob(&base) == conventions_blob(&head) {
         None
     } else {
-        Some(world(
+        Some(graph(
             &head_sha,
             &base_conv,
             "head with base's conventions",
         )?)
     };
-    // The comparison needs the graphs only, not the files and trees they were read from.
-    drop(kept);
+    let changed = if impact {
+        impact::changed_paths(checkout, &base_sha, &head_sha)?
+    } else {
+        Vec::new()
+    };
+    Ok(Read {
+        input: Input::Checkout(files),
+        target,
+        base,
+        head,
+        hidden,
+        others,
+        checks,
+        checks_at,
+        conventions_at,
+        changed,
+    })
+}
+
+/// Compares head with base, and with `impact` head with the merge base under the target's policy,
+/// from a checkout or from saved graphs.
+pub(crate) fn compare(a: &Args, impact: bool) -> Result<Comparison> {
+    let Read {
+        input,
+        target,
+        base,
+        head,
+        hidden: head_by_base,
+        others,
+        checks,
+        checks_at,
+        conventions_at,
+        changed,
+    } = if saved::requested(a) {
+        saved::read(a, impact)?
+    } else {
+        read_checkout(a, impact)?
+    };
+    let same_conventions = conventions_blob(&base) == conventions_blob(&head);
+    let hidden_unknown = !same_conventions && head_by_base.is_none();
+    let conventions_note = if same_conventions {
+        "--conventions replaces it at both revisions"
+    } else if hidden_unknown {
+        "the evidence the edit hides is unknown without a graph of head built with base's \
+         conventions"
+    } else {
+        "head is also read with base's conventions, and what only they find is listed as hidden \
+         evidence"
+    };
+    let (base_sha, head_sha) = (base.revision.clone(), head.revision.clone());
+    // Entries whose findings nobody can say base accepted.
+    let uncollected: Vec<_> = checks
+        .accepts
+        .iter()
+        .filter(|a| evidence::uncollected(&base, a))
+        .collect();
+    let world = |repo: Repo| {
+        let mut repos = vec![repo];
+        repos.extend(others.iter().cloned());
+        World::new(repos)
+    };
+    let (base, head) = (world(base), world(head));
+    let head_by_base = head_by_base.map(world);
     let d = Diff {
         base: &base,
         head: &head,
@@ -1411,9 +1527,11 @@ pub(crate) fn compare(a: &Args, impact: bool) -> Result<Comparison> {
     for s in &rh.sections {
         for i in &s.items {
             if i.lapsed.is_some()
-                && before
-                    .get(i.id.as_str())
-                    .is_some_and(|state| *state == State::Accepted || i.expired())
+                && before.get(i.id.as_str()).is_some_and(|state| {
+                    *state == State::Accepted
+                        || i.expired()
+                        || uncollected.iter().any(|a| a.holds(&head, i))
+                })
             {
                 before.remove(i.id.as_str());
                 found.push(Change {
@@ -1490,7 +1608,7 @@ pub(crate) fn compare(a: &Args, impact: bool) -> Result<Comparison> {
             (&checks_at, &conventions_at),
             (&base_sha, &head_sha),
             a.opt("checks"),
-            conventions_file,
+            conventions_note,
         )?,
     }];
     // The zones of the repository's own checks file at both revisions, when either declares
@@ -1601,7 +1719,9 @@ pub(crate) fn compare(a: &Args, impact: bool) -> Result<Comparison> {
         a.opt("checks").is_none() && checks_at.1.is_some() && checks_at.0 != checks_at.1
     });
     Ok(Comparison {
-        checkout: checkout.to_string(),
+        input,
+        changed,
+        hidden_unknown,
         target,
         base,
         head,

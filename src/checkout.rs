@@ -1,14 +1,16 @@
 //! The files of a revision the graph and the corpus read, and the interface graph built from
 //! them, which `threatmap graph` prints. Nothing is written to a checkout.
 
+use crate::checks::{self, Checks};
 use crate::conventions::{self, Conventions};
-use crate::evidence::{Digests, Selector};
+use crate::evidence::{self, Digests, Selector};
 use crate::files::{Files, Pattern, SYMLINK};
 use crate::graph;
+use crate::sources::{Collected, Inputs, RootFile};
 use crate::util::{Args, Spec};
 use anyhow::{Result, bail, ensure};
 use std::borrow::Borrow;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::Write;
 use std::path::Path;
 
@@ -317,9 +319,37 @@ pub fn graph_with(
     Ok((g, digests))
 }
 
+/// What comparing the graph of `sha` with another reads besides the graph: every tracked path, the
+/// revision's own files, and the evidence `policy` names, found as `digests`.
+fn comparison_inputs(
+    files: &Files,
+    sha: &str,
+    policy: &Checks,
+    digests: &Digests,
+) -> Result<Inputs> {
+    let own = |path| -> Result<Option<RootFile>> {
+        Ok(conventions::blob_at(files, sha, path)?.map(|(blob, text)| RootFile { blob, text }))
+    };
+    let (mut tree, mut tree_escaped) = (BTreeMap::new(), BTreeMap::new());
+    for f in files.list(sha, &[])?.iter() {
+        let object = format!("{:06o} {}", f.mode, f.oid);
+        match std::str::from_utf8(&f.path) {
+            Ok(path) => tree.insert(path.to_string(), object),
+            Err(_) => tree_escaped.insert(f.path.escape_ascii().to_string(), object),
+        };
+    }
+    Ok(Inputs {
+        tree,
+        tree_escaped,
+        conventions_file: own(conventions::FILE)?,
+        checks_file: own(checks::FILE)?,
+        evidence: Collected::new(policy, digests),
+    })
+}
+
 const GRAPH_SPEC: Spec = Spec {
     usage: "usage: threatmap graph --repo [<name>=]<checkout>[@<rev>] [--rev HEAD] [--threads 4]
-                       [--conventions <file>] [--out <file>]
+                       [--conventions <file>] [--out <file> [--comparison [--checks <file>]]]
        threatmap graph --archive [<name>=]<file>@<commit> [--strip-root] [the options above]
        threatmap graph --tree [<name>=]<directory>@<commit> [the options above]
        threatmap graph --format-id
@@ -334,6 +364,11 @@ const GRAPH_SPEC: Spec = Spec {
   full revision SHA and what vouches for it, the conventions' blob id, the extraction rules and the number of lines of
   each kind, then the same lines. `flows` and `diff` read it with --graph <file>, so other repositories' pipelines
   can join it without its checkout. The file appears whole or not at all.
+  --comparison adds what `diff`, `impact` and `report` read to compare two graph files: every
+  tracked path with its mode and object ID, the text of the revision's own conventions and checks
+  files, and the digests of the evidence the accept entries name. Those entries come from --checks,
+  else from the revision's own checks. Give the checks that will judge the comparison to every
+  graph of it.
   --format-id prints `<format>-<rules hash>`: graph files of the same id are what this release
   reads, so a published graph's name can carry it.",
     options: &[
@@ -344,8 +379,9 @@ const GRAPH_SPEC: Spec = Spec {
         "threads",
         "conventions",
         "out",
+        "checks",
     ],
-    switches: &["format-id", "strip-root"],
+    switches: &["format-id", "strip-root", "comparison"],
     positional: 0,
 };
 
@@ -358,6 +394,15 @@ pub fn graph_run(raw: &[String]) -> Result<()> {
         println!("{}", crate::sources::format_id());
         return Ok(());
     }
+    let comparison = a.switch("comparison");
+    ensure!(
+        !comparison || a.opt("out").is_some(),
+        "--comparison goes with --out"
+    );
+    ensure!(
+        comparison || a.opt("checks").is_none(),
+        "--checks goes with --comparison"
+    );
     let t = std::time::Instant::now();
     let (name, files, rev) = match crate::sources::export(&a)? {
         Some((name, files)) => {
@@ -377,12 +422,27 @@ pub fn graph_run(raw: &[String]) -> Result<()> {
             (name, Files::git(checkout), rev)
         }
     };
-    let (sha, g, loaded) = graph_of(
+    let sha = files.resolve(rev)?;
+    let loaded = conventions::load(&files, &sha, a.opt("conventions"))?;
+    let name = name
+        .or(loaded.conv.name.as_deref())
+        .map_or_else(|| files.default_name(), str::to_string);
+    let policy = match a.opt("checks") {
+        Some(f) => checks::load_file(f)?,
+        None if comparison => checks::at_revision(&files, &sha)?
+            .map(|(c, _)| c.owned_by(&name))
+            .unwrap_or_default(),
+        None => Checks::default(),
+    };
+    let selectors = evidence::wanted_in(&policy, &name);
+    let (g, digests) = graph_with(
         &files,
-        rev,
+        &sha,
         crate::sources::MAX_FILE_BYTES,
         a.num("threads", 4usize)?,
-        a.opt("conventions"),
+        &loaded.conv,
+        Some(&mut GraphFiles::default()),
+        &selectors,
     )?;
     eprintln!("conventions: {}", loaded.describe());
     eprintln!(
@@ -404,15 +464,17 @@ pub fn graph_run(raw: &[String]) -> Result<()> {
         t.elapsed().as_secs_f64()
     );
     if let Some(out) = a.opt("out") {
-        let name = name.map_or_else(
-            || {
-                let name = loaded.conv.name.clone();
-                name.unwrap_or_else(|| files.default_name())
-            },
-            str::to_string,
-        );
-        let revision = (&sha[..], files.revision_source());
-        crate::sources::write(Path::new(out), &name, revision, &loaded.source, &g)?;
+        let inputs = comparison
+            .then(|| comparison_inputs(&files, &sha, &policy, &digests))
+            .transpose()?;
+        crate::sources::write(
+            Path::new(out),
+            &name,
+            (&sha, files.revision_source()),
+            &loaded.source,
+            &g,
+            inputs.as_ref(),
+        )?;
         eprintln!("wrote the graph of {name} to {out}");
         return Ok(());
     }

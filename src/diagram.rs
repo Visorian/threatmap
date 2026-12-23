@@ -101,7 +101,7 @@ pub fn run(raw: &[String]) -> Result<()> {
             },
         )?;
         let sections = model
-            .sections(&files, &sha)
+            .sections(Some(&files), &sha)
             .with_context(|| format!("{} at {rev}", model.path()))?
             .unwrap_or_default();
         Ok(Revision {

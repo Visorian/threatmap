@@ -139,9 +139,13 @@ impl<'a> Selection<'a> {
     }
 
     /// The decisions, at `rev` of `files` unless the model is external.
-    pub(crate) fn sections(&self, files: &Files, rev: &str) -> Result<Option<Vec<Section>>> {
+    pub(crate) fn sections(
+        &self,
+        files: Option<&Files>,
+        rev: &str,
+    ) -> Result<Option<Vec<Section>>> {
         match self {
-            Self::Repository(path) => at(files, rev, path),
+            Self::Repository(path) => at(files.context("saved graphs hold no model")?, rev, path),
             Self::External(local) => Ok(Some(local.model.sections.clone())),
         }
     }
@@ -596,21 +600,14 @@ impl Review {
         Ok(Some(Self::new(model, gaps, Some((rev, &paths)), rules)))
     }
 
-    /// The review of an external model, with the mapped paths at a commit of a checkout if given.
+    /// The review of an external model, with its mapped paths among those `tracked` holds.
     pub(crate) fn external<'a>(
         local: &Local,
-        commit: Option<(&Files, &str, &str)>,
+        tracked: Option<(&str, &BTreeSet<&str>)>,
         rules: impl IntoIterator<Item = &'a checks::Rule>,
-    ) -> Result<Self> {
-        let tree = commit
-            .map(|(files, sha, rev)| Ok::<_, anyhow::Error>((rev, files.paths(sha)?)))
-            .transpose()?;
-        let paths = tree
-            .as_ref()
-            .map(|(rev, tree)| (*rev, tree.split_terminator('\0').collect()));
-        let tracked = paths.as_ref().map(|(rev, paths)| (*rev, paths));
+    ) -> Self {
         let (model, gaps) = (local.model.clone(), local.gaps.clone());
-        Ok(Self::new(model, gaps, tracked, rules))
+        Self::new(model, gaps, tracked, rules)
     }
 
     pub(crate) fn json(&self) -> serde_json::Value {

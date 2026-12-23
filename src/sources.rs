@@ -6,9 +6,14 @@
 //! A graph file is JSON lines: a header naming the format, the repository, the full revision,
 //! the conventions' blob id and the extraction rules, then the node, edge and unresolved lines
 //! `threatmap graph` prints. Edges name their nodes by key, which is unique within a graph.
+//!
+//! `graph --comparison` adds the [`Inputs`] a comparison of two files reads. They are a field of
+//! the header, which readers of the same format ignore when they do not know it, so the format
+//! stays as it is.
 
 use crate::checkout::{GraphFiles, graph_with};
 use crate::checks::Checks;
+use crate::evidence::{Digests, Pinned, Selector};
 use crate::files::{Export, Files, RevisionSource};
 #[cfg(feature = "full")]
 use crate::flows::workspace_name;
@@ -18,9 +23,9 @@ use crate::graph::{self, Cite, Edge, Graph, Node, Unresolved};
 use crate::snapshot::Workspace;
 use crate::util::Args;
 use anyhow::{Context, Result, bail, ensure};
-use serde::Deserialize;
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::json;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 
@@ -267,6 +272,7 @@ pub fn load(named: &[Named], mode: Load) -> Result<(Vec<Repo>, Checks)> {
     let mut pending = Vec::new();
     for (i, n) in named.iter().enumerate() {
         let mut graph_sha256 = None;
+        let mut evidence = None;
         let revision_source;
         let (revision, g, conventions, checks) = match &n.source {
             #[cfg(feature = "full")]
@@ -305,6 +311,7 @@ pub fn load(named: &[Named], mode: Load) -> Result<(Vec<Repo>, Checks)> {
             }
             Source::Graph(file) => {
                 let (h, g) = read(file)?;
+                evidence = h.inputs(file)?.map(|i| i.digests()).transpose()?;
                 graph_sha256 = Some(h.sha256);
                 revision_source = h.revision_source;
                 let conventions = crate::conventions::described(&h.conventions_source);
@@ -319,7 +326,7 @@ pub fn load(named: &[Named], mode: Load) -> Result<(Vec<Repo>, Checks)> {
             conventions,
             graph_sha256,
             checks,
-            evidence: None,
+            evidence,
         });
     }
     let mut checks = match mode {
@@ -365,6 +372,96 @@ pub fn load(named: &[Named], mode: Load) -> Result<(Vec<Repo>, Checks)> {
     Ok((repos, checks))
 }
 
+/// What comparing two graph files reads besides their graphs.
+#[derive(Serialize, Deserialize)]
+pub struct Inputs {
+    /// The mode and the object ID of each tracked path, submodules and symbolic links included.
+    pub tree: BTreeMap<String, String>,
+    /// The same for paths that are not UTF-8, by their escaped bytes.
+    pub tree_escaped: BTreeMap<String, String>,
+    /// The conventions file the revision carries. The header names the one the graph was built
+    /// with.
+    #[serde(deserialize_with = "nullable")]
+    pub conventions_file: Option<RootFile>,
+    /// The checks file the revision carries, whatever policy `evidence` was collected for.
+    #[serde(deserialize_with = "nullable")]
+    pub checks_file: Option<RootFile>,
+    pub evidence: Collected,
+}
+
+/// A file at the root of a revision.
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+pub struct RootFile {
+    pub blob: String,
+    pub text: String,
+}
+
+/// The evidence a policy names in the repository.
+#[derive(Serialize, Deserialize)]
+pub struct Collected {
+    /// The checks files that name it, with their SHA-256.
+    policy: BTreeMap<String, String>,
+    selectors: BTreeMap<String, Digest>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum Digest {
+    Digest(String),
+    /// Why the selector names nothing at the revision.
+    Missing(String),
+}
+
+/// A field that may be null but not absent, which serde would read as null.
+fn nullable<'de, D: Deserializer<'de>, T: Deserialize<'de>>(d: D) -> Result<Option<T>, D::Error> {
+    Option::deserialize(d)
+}
+
+impl Collected {
+    pub fn new(policy: &Checks, digests: &Digests) -> Self {
+        Self {
+            policy: policy
+                .origins
+                .iter()
+                .cloned()
+                .zip(policy.digests.iter().cloned())
+                .collect(),
+            selectors: digests
+                .iter()
+                .map(|(s, found)| {
+                    let found = match found {
+                        Ok(p) => Digest::Digest(p.digest.clone()),
+                        Err(why) => Digest::Missing(why.clone()),
+                    };
+                    (s.to_string(), found)
+                })
+                .collect(),
+        }
+    }
+}
+
+impl Inputs {
+    /// The evidence as a checkout gives it, without the references behind a digest.
+    pub fn digests(&self) -> Result<Digests> {
+        self.evidence
+            .selectors
+            .iter()
+            .map(|(text, found)| {
+                let selector = Selector::parse(text)
+                    .map_err(|why| anyhow::anyhow!("evidence selector {text:?} {why}"))?;
+                let found = match found {
+                    Digest::Digest(digest) => Ok(Pinned {
+                        digest: digest.clone(),
+                        references: Vec::new(),
+                    }),
+                    Digest::Missing(why) => Err(why.clone()),
+                };
+                Ok((selector, found))
+            })
+            .collect()
+    }
+}
+
 /// The header of a graph file.
 #[derive(Deserialize)]
 pub struct Header {
@@ -382,11 +479,46 @@ pub struct Header {
     /// The SHA-256 of the whole file, set once it is read.
     #[serde(skip)]
     sha256: String,
+    /// Kept as it is until [`Header::inputs`] can say what is wrong with it.
+    comparison: Option<serde_json::Value>,
     coverage: graph::Coverage,
     /// Lines of each kind the file holds, so a truncated file is refused.
     nodes: usize,
     edges: usize,
     unresolved: usize,
+}
+
+impl Header {
+    /// The comparison inputs of the file at `path`, if it was written with them.
+    pub fn inputs(&self, path: &Path) -> Result<Option<Inputs>> {
+        self.comparison
+            .as_ref()
+            .map(Inputs::deserialize)
+            .transpose()
+            .with_context(|| format!("read the comparison inputs of {}", path.display()))
+    }
+}
+
+/// The repository of a graph file written for a comparison, and what the comparison reads.
+pub fn read_comparison(path: &Path) -> Result<(Repo, Inputs)> {
+    let (h, g) = read(path)?;
+    let inputs = h.inputs(path)?.with_context(|| {
+        format!(
+            "{} holds no comparison inputs; write it with `threatmap graph --comparison --out`",
+            path.display()
+        )
+    })?;
+    let repo = Repo {
+        conventions: crate::conventions::described(&h.conventions_source),
+        name: h.repo,
+        revision: h.revision,
+        revision_source: h.revision_source,
+        g,
+        graph_sha256: Some(h.sha256),
+        checks: None,
+        evidence: Some(inputs.digests()?),
+    };
+    Ok((repo, inputs))
 }
 
 #[derive(Deserialize)]
@@ -631,6 +763,7 @@ pub fn write(
     revision: (&str, RevisionSource),
     conventions: &Option<(String, String)>,
     g: &Graph,
+    comparison: Option<&Inputs>,
 ) -> Result<()> {
     let name = path
         .file_name()
@@ -640,7 +773,7 @@ pub fn write(
         name.to_string_lossy(),
         std::process::id()
     ));
-    let written = write_to(&tmp, repo, revision, conventions, g).and_then(|()| {
+    let written = write_to(&tmp, repo, revision, conventions, g, comparison).and_then(|()| {
         std::fs::rename(&tmp, path)
             .with_context(|| format!("rename {} to {}", tmp.display(), path.display()))
     });
@@ -656,29 +789,31 @@ fn write_to(
     revision: (&str, RevisionSource),
     conventions: &Option<(String, String)>,
     g: &Graph,
+    comparison: Option<&Inputs>,
 ) -> Result<()> {
     let f =
         std::fs::File::create_new(path).with_context(|| format!("create {}", path.display()))?;
     let mut out = std::io::BufWriter::new(f);
-    serde_json::to_writer(
-        &mut out,
-        &json!({
-            "type": "graph",
-            "format": FORMAT,
-            "tool": crate::report::tool(),
-            "repo": repo,
-            "revision": revision.0,
-            "revision_source": revision.1,
-            "conventions": conventions.as_ref().map(|(_, blob)| blob),
-            "conventions_source": crate::conventions::describe(conventions),
-            "rules": graph::DESCRIPTION,
-            "format_id": format_id(),
-            "coverage": g.coverage,
-            "nodes": g.nodes.len(),
-            "edges": g.edges.len(),
-            "unresolved": g.unresolved.len(),
-        }),
-    )?;
+    let mut header = json!({
+        "type": "graph",
+        "format": FORMAT,
+        "tool": crate::report::tool(),
+        "repo": repo,
+        "revision": revision.0,
+        "revision_source": revision.1,
+        "conventions": conventions.as_ref().map(|(_, blob)| blob),
+        "conventions_source": crate::conventions::describe(conventions),
+        "rules": graph::DESCRIPTION,
+        "format_id": format_id(),
+        "coverage": g.coverage,
+        "nodes": g.nodes.len(),
+        "edges": g.edges.len(),
+        "unresolved": g.unresolved.len(),
+    });
+    if let Some(inputs) = comparison {
+        header["comparison"] = serde_json::to_value(inputs)?;
+    }
+    serde_json::to_writer(&mut out, &header)?;
     out.write_all(b"\n")?;
     write_lines(&mut out, g)?;
     out.into_inner()
