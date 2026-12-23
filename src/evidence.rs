@@ -6,9 +6,10 @@
 //! [`crate::graph::ts::Ctx::references`]): of a module the resolver proves reaches it only
 //! through direct calls, each call's path, kind and argument shape; of any other, its path and
 //! blob id; framed by length prefixes and sorted. When a digest differs at the revision checked,
-//! or a selector names nothing there, the entry no longer holds its findings. Only a graph built
-//! from a revision's files (`--repo`, `--archive` or `--tree`) has digests; a `--db` workspace or a `--graph` file holds
-//! no blobs or syntax trees, so an entry with evidence holds nothing there.
+//! or a selector names nothing there, the entry no longer holds its findings. Digests are taken
+//! from a revision's files (`--repo`, `--archive` or `--tree`). A graph file holds those
+//! `graph --comparison` collected, and a `--db` workspace or another graph file holds none, so an
+//! entry with evidence that was not collected holds nothing there.
 
 use crate::checks::{Accept, Checks};
 use crate::files::{Files, Pattern, SYMLINK};
@@ -46,7 +47,7 @@ fn repo_path(p: &str) -> Result<String, String> {
 
 impl Selector {
     /// `file:<path>` or `callers:<module path>#<function>`.
-    fn parse(s: &str) -> Result<Self, String> {
+    pub fn parse(s: &str) -> Result<Self, String> {
         match s.split_once(':') {
             Some(("file", path)) if !path.trim().is_empty() => Ok(Self::File(repo_path(path)?)),
             Some(("callers", v)) => match v.rsplit_once('#') {
@@ -145,6 +146,12 @@ pub fn wanted(checks: &Checks, first: Option<&str>) -> BTreeMap<String, BTreeSet
     out
 }
 
+/// The selectors `checks` name in the repository `name`, where one without a prefix names it too.
+pub fn wanted_in(checks: &Checks, name: &str) -> Vec<Selector> {
+    let mut by_repo = wanted(checks, Some(name));
+    by_repo.remove(name).into_iter().flatten().collect()
+}
+
 /// What `repos` pin now for evidence `e` of entry `a`, or why nothing.
 pub fn current<'r>(repos: &'r [Repo], a: &Accept, e: &Evidence) -> Result<&'r Pinned, String> {
     let Some(name) = repo_of(a, e, repos.first().map(|r| r.name.as_str())) else {
@@ -156,26 +163,49 @@ pub fn current<'r>(repos: &'r [Repo], a: &Accept, e: &Evidence) -> Result<&'r Pi
     let Some(digests) = &repo.evidence else {
         return Err(format!(
             "cannot be checked: the graph of {name} comes from a --db workspace or a --graph \
-             file, which hold no blobs or syntax trees; give it as --repo"
+             file, which hold no blobs or syntax trees; give it as --repo or as a graph written \
+             with --comparison"
         ));
     };
     match digests.get(&e.selector) {
         Some(Ok(p)) => Ok(p),
         Some(Err(why)) => Err(format!("{why} at {}", repo.revision)),
-        None => Err(format!("was not digested at {}", repo.revision)),
+        None => Err(format!(
+            "was not collected for the graph of {name} at {}; build it with the checks that \
+             judge this run",
+            repo.revision
+        )),
     }
 }
 
+/// Whether `repo`, whose name is `first` when a selector names none, holds an answer for `e`: a
+/// digest, or that the selector names nothing.
+fn collected(repo: &Repo, a: &Accept, e: &Evidence, first: Option<&str>) -> bool {
+    repo_of(a, e, first) == Some(&repo.name)
+        && repo
+            .evidence
+            .as_ref()
+            .is_some_and(|digests| digests.contains_key(&e.selector))
+}
+
+/// Whether evidence that `a` names in the diffed repository `repo` was never collected, so nothing
+/// shows if the entry held its findings there.
+pub fn uncollected(repo: &Repo, a: &Accept) -> bool {
+    let first = Some(repo.name.as_str());
+    a.evidence
+        .iter()
+        .any(|e| repo_of(a, e, first) == first && !collected(repo, a, e, first))
+}
+
 /// The evidence of accept entries that these `repos` cannot check at all, each with the reason: a
-/// saved graph holds no files, or the run does not load the repository.
+/// saved graph does not hold it, or the run does not load the repository.
 pub fn unavailable(repos: &[Repo], checks: &Checks) -> Vec<String> {
     let first = repos.first().map(|r| r.name.as_str());
-    let digested = |name: &str| repos.iter().any(|r| r.name == name && r.evidence.is_some());
     checks
         .accepts
         .iter()
         .flat_map(|a| a.evidence.iter().map(move |e| (a, e)))
-        .filter(|(a, e)| !repo_of(a, e, first).is_some_and(digested))
+        .filter(|(a, e)| !repos.iter().any(|r| collected(r, a, e, first)))
         .filter_map(|(a, e)| {
             let why = current(repos, a, e).err()?;
             Some(format!(

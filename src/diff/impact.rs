@@ -1,10 +1,10 @@
 //! Map a PR's interface changes and paths to the target branch's threat model, or to one the
 //! caller supplies.
 //! An affected section calls for review. Strict mode enforces that review in CI.
-use super::{Diff, Group};
+use super::{Comparison, Diff, Input};
 use crate::checks::Checks;
 use crate::conventions::glob;
-use crate::files::{Files, git_bytes};
+use crate::files::{Files, RevisionSource, git_bytes};
 use crate::model::{self, Origin, Section, Selection};
 use crate::util::{Args, Spec};
 use anyhow::{Context, Result, ensure};
@@ -17,6 +17,9 @@ const SPEC: Spec = Spec {
                         [--threat-model <path>|--external-model <path>]
                         [--conventions <file>] [--checks <file>]
                         [--db|--graph [<name>=]<value> ...] [--json] [--fail-on-new] [--strict]
+       threatmap impact --base-graph <file> --head-graph <file> --external-model <path>
+                        [--hidden-graph <file>] [--target <sha> --target-checks <file>]
+                        [--checks <file>] [--db|--graph ...] [--json] [--fail-on-new] [--strict]
   Compare the merge base to head. Read the repository-relative Markdown or .json model
   from the target revision (default docs/threat-model). --external-model reads a local one
   instead, like --checks, and does not compare its changes. Map Code: and optional Tests:
@@ -25,7 +28,14 @@ const SPEC: Spec = Spec {
   evidence list for a PR reviewer. --fail-on-new uses the same exit codes as diff.
   --strict exits 1 for any boundary or model change, unavailable mapping, incomplete
   inputs, missing required policy, failing check or stale/loose acceptance. With
-  --json it includes the complete interface diff and a gate verdict.",
+  --json it includes the complete interface diff and a gate verdict.
+  --base-graph and --head-graph compare two files `graph --comparison --out` wrote, without a
+  checkout. Write the first at the merge base, which Threatmap cannot verify. Its revision is
+  the target too, and its checks judge both, unless --target names the commit the target branch is
+  at and --target-checks holds the checks that commit carries. --checks replaces the policy, so
+  edits to the repository's own checks correct nothing in it. When the conventions differ,
+  --hidden-graph names a graph of head built with base's. Without it the evidence the edit hides
+  is unknown, and --strict and --fail-on-new exit 1.",
     options: &[
         "repo",
         "base",
@@ -36,6 +46,11 @@ const SPEC: Spec = Spec {
         "checks",
         "db",
         "graph",
+        "base-graph",
+        "head-graph",
+        "hidden-graph",
+        "target",
+        "target-checks",
     ],
     switches: &["json", "fail-on-new", "strict"],
     positional: 0,
@@ -59,7 +74,7 @@ pub fn run(raw: &[String]) -> Result<ExitCode> {
     } else {
         report.print();
     }
-    let fail = review || (a.switch("fail-on-new") && !c.new.is_empty());
+    let fail = review || (a.switch("fail-on-new") && c.new_or_unknown());
     Ok(ExitCode::from(u8::from(fail)))
 }
 
@@ -78,6 +93,12 @@ pub(crate) struct Report {
     repo: String,
     base: String,
     merge_base: String,
+    /// False for saved graphs, whose base the caller chose.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    merge_base_verified: Option<bool>,
+    /// What vouches for the commits of saved graphs.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    revision_sources: Option<RevisionSources>,
     head: String,
     threat_model: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -90,8 +111,17 @@ pub(crate) struct Report {
     sections: Vec<Section>,
     changes: BTreeMap<&'static str, usize>,
     new_findings: usize,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    hidden_unknown: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     gate: Option<Gate>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct RevisionSources {
+    merge_base: RevisionSource,
+    head: RevisionSource,
 }
 
 #[derive(Serialize)]
@@ -158,6 +188,9 @@ impl Report {
                 reasons.push("remove stale accept entries or correct their counts".into());
             }
         }
+        if self.hidden_unknown {
+            reasons.push("evidence the conventions edit hides is unknown".into());
+        }
         if self.new_findings > 0 {
             reasons.push(format!("{} new failing findings", self.new_findings));
         }
@@ -178,6 +211,18 @@ impl Report {
             "{} ({}) {}..{}",
             self.repo, self.state, self.merge_base, self.head
         );
+        if let Some(sources) = &self.revision_sources {
+            for (side, source) in [("base", sources.merge_base), ("head", sources.head)] {
+                if source == RevisionSource::Caller {
+                    println!("Only the caller names the {side} commit.");
+                }
+            }
+        }
+        if self.merge_base_verified == Some(false) {
+            println!(
+                "The caller chose the base. Threatmap did not verify that it is the merge base."
+            );
+        }
         match &self.external_model {
             Some(origin) => println!("Using {origin}"),
             None => println!("Model {} at {}", self.threat_model, self.base),
@@ -232,20 +277,9 @@ fn bounded(line: &str) -> String {
     out
 }
 
-pub(super) fn report(
-    repo: &str,
-    model: &Selection,
-    target: &str,
-    d: &Diff,
-    groups: &[Group],
-    new_findings: usize,
-) -> Result<Report> {
-    let path = model.path();
-    let external = model.origin();
-    let merge_base = &d.base.repos[0].revision;
-    let head = &d.head.repos[0].revision;
-    let files = Files::git(repo);
-    // A rename affects both paths, including moves out of a mapped directory.
+/// Paths that differ between two commits. A rename affects both paths, including moves out of a
+/// mapped directory.
+pub(super) fn changed_paths(repo: &str, base: &str, head: &str) -> Result<Vec<String>> {
     let bytes = git_bytes(
         repo,
         &[
@@ -257,16 +291,28 @@ pub(super) fn report(
             "--no-ext-diff",
             "--no-textconv",
             "--ignore-submodules=none",
-            merge_base,
+            base,
             head,
             "--",
         ],
     )?;
     let names = std::str::from_utf8(&bytes).context("a changed path is not UTF-8")?;
-    let paths: Vec<_> = names.split_terminator('\0').collect();
+    Ok(names.split_terminator('\0').map(str::to_owned).collect())
+}
+
+pub(super) fn report(c: &Comparison, model: &Selection, new_findings: usize) -> Result<Report> {
+    let (target, groups, paths) = (c.target.as_str(), &c.groups, &c.changed);
+    let files = match &c.input {
+        Input::Checkout(files) => Some(files),
+        Input::Graphs { .. } => None,
+    };
+    let path = model.path();
+    let external = model.origin();
+    let merge_base = &c.base.repos[0].revision;
+    let head = &c.head.repos[0].revision;
     let model_changed = external.is_none().then(|| {
         paths.iter().any(|name| {
-            *name == path
+            name == path
                 || name
                     .strip_prefix(path)
                     .is_some_and(|suffix| suffix.starts_with('/'))
@@ -279,11 +325,11 @@ pub(super) fn report(
         ));
     }
     let edited = model_changed == Some(true);
-    let model_sections = if edited {
+    let model_sections = if let Some(files) = files.filter(|_| edited) {
         evidence.push(format!(
             "The PR changes {path}. Review it against the target model."
         ));
-        edited_sections(&files, path, merge_base, head).unwrap_or_else(|e| {
+        edited_sections(files, path, merge_base, head).unwrap_or_else(|e| {
             evidence.push(format!("Could not compare model sections ({e})."));
             BTreeSet::new()
         })
@@ -291,7 +337,7 @@ pub(super) fn report(
         BTreeSet::new()
     };
     let mapped = model
-        .sections(&files, target)
+        .sections(files, target)
         .and_then(|model| model.context("model absent on the target"));
     let unknown = mapped.is_err();
     let mut sections = mapped.unwrap_or_else(|e| {
@@ -317,7 +363,7 @@ pub(super) fn report(
         paths
             .iter()
             .filter(|p| patterns.iter().any(|g| glob(g, p)))
-            .map(|p| p.to_string())
+            .cloned()
             .collect::<Vec<_>>()
     };
     let mut outside_target: BTreeSet<_> = model_sections.iter().map(String::as_str).collect();
@@ -347,11 +393,18 @@ pub(super) fn report(
         "unknown"
     } else if changes.keys().any(|&k| k != "files") {
         "surface-changed"
-    } else if edited || !sections.is_empty() || !changes.is_empty() {
+    } else if edited || !sections.is_empty() || !changes.is_empty() || c.hidden_unknown {
         "boundary-touched"
     } else {
         "none"
     };
+    if c.hidden_unknown {
+        evidence.push(
+            "Evidence the conventions edit hides is unknown without a graph of head built with \
+             base's conventions."
+                .into(),
+        );
+    }
     if !changes.is_empty() {
         let counts = changes
             .iter()
@@ -394,13 +447,13 @@ pub(super) fn report(
             s.title
         ));
     }
-    if let Some(c) = groups
+    if let Some(first) = groups
         .iter()
         .filter(|g| g.key != "files")
         .flat_map(|g| &g.items)
         .next()
     {
-        evidence.push(format!("{} {}", c.change, c.what));
+        evidence.push(format!("{} {}", first.change, first.what));
     }
     if evidence.len() > 6 {
         let omitted = evidence.len() - 5;
@@ -410,9 +463,14 @@ pub(super) fn report(
         ));
     }
     Ok(Report {
-        repo: d.base.repos[0].name.clone(),
+        repo: c.base.repos[0].name.clone(),
         base: target.into(),
         merge_base: merge_base.clone(),
+        merge_base_verified: c.is_saved().then_some(false),
+        revision_sources: c.is_saved().then(|| RevisionSources {
+            merge_base: c.base.repos[0].revision_source,
+            head: c.head.repos[0].revision_source,
+        }),
         head: head.clone(),
         threat_model: path.into(),
         external_model: external.cloned(),
@@ -423,6 +481,7 @@ pub(super) fn report(
         sections,
         changes,
         new_findings,
+        hidden_unknown: c.hidden_unknown,
         gate: None,
     })
 }

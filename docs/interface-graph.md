@@ -25,7 +25,7 @@ Repository names resolve in this order:
 
 ### Source archives and directories
 
-`--archive` and `--tree` read a revision without Git. They start no process, open no connection and write no source to disk. `graph`, `flows`, `evidence`, `model` and `report` accept them. `report --base` needs a checkout, because an archive holds one commit.
+`--archive` and `--tree` read a revision without Git. They start no process, open no connection and write no source to disk. `graph`, `flows`, `evidence`, `model` and `report` accept them. `report --base` needs a checkout, because an archive holds one commit. To compare two archives, [save a graph of each](#comparison-inputs).
 
 ```nu
 threatmap flows --archive shop=shop.tar.gz@4f1c0b9e2d7a83f56c1e09b3d7f25a3f9a0c5d7e --strip-root --check
@@ -58,6 +58,33 @@ Threatmap cannot tell when an archive lacks a file. `git archive` leaves out pat
 The first line is a header (`"type": "graph"`) containing the format version, the [tool](report.md#json-documents) that wrote it, repository name, full 40-character commit SHA with its [`revision_source`](#source-archives-and-directories), conventions blob ID, extraction rules identifier, input coverage, and line counts for `nodes`, `edges`, and `unresolved`. The remaining lines hold the node, edge, and unresolved records that `threatmap graph` prints to stdout.
 
 `flows` and `diff` reject truncated files, other format versions, and graphs built with different extraction rules. `threatmap graph --format-id` prints `<format>-<rules hash>`, which stays identical across releases that do not change the graph format or extraction rules.
+
+### Comparison inputs
+
+`--comparison` adds what `diff`, `impact` and `report` need to [compare two graph files](impact.md#compare-saved-graphs) without a checkout. Files written without the option do not change.
+
+```nu
+threatmap graph --repo shop=.@4f1c0b9e2d7a83f56c1e09b3d7f25a3f9a0c5d7e --out base.graph --comparison --checks policy.toml
+```
+
+The header then has a `comparison` object with these fields:
+
+| Field | Contents |
+| --- | --- |
+| `tree` | Every tracked path with its mode and object ID, also paths the graph does not read. |
+| `tree_escaped` | The same for paths that are not UTF-8, written with escapes. `impact` and `report` exit `2` when such a path changed, as they do on a checkout. |
+| `conventions_file`, `checks_file` | The object ID and the text of the revision's own `.threatmap.toml` and `.threatmap-checks.toml`, or `null` without one. With `--conventions`, the header's `conventions` names the file that was used. |
+| `evidence` | The digests of the [evidence](evidence.md) that accept entries name, or the reason a selector has none. |
+
+`--checks` names the policy whose accept entries supply the evidence selectors. Without it, they come from the revision's own checks. Give every graph of a comparison the policy that will judge it. A selector the policy did not name was never collected. Reports say so instead of claiming that it matched nothing.
+
+A comparison checks these fields before it uses them. The regular files in `tree` and `tree_escaped` must add up to `coverage.tracked`. The two root files must match their entries in `tree`, and the header's `conventions` and `conventions_source` must agree with each other. Without `--conventions`, they must also name the revision's own file. This finds a damaged or incomplete file. It does not prove who wrote it, so take graph files only from a source you trust.
+
+The file lists every path in the repository and holds the text of both configuration files. Restrict it to people who may read the repository.
+
+An archive or a directory does not record the commits of submodules. Write both graphs from a checkout if a change to a submodule matters. Do not mix a checkout with the other two, or every submodule counts as changed.
+
+`--comparison` does not raise the graph format. An older release that reads the same format ID ignores the object and joins the file like any other. `--graph` files with it also supply their evidence digests to `flows --check`.
 
 ### Input coverage
 
@@ -164,6 +191,8 @@ Each section contains `count`, `unproven`, `items` (active findings), `accepted`
 ```nu
 threatmap diff --repo shop=~/src/shop --base main --head HEAD --graph billing=billing.graph --fail-on-new
 ```
+
+`--base-graph` and `--head-graph` compare two [saved graphs](impact.md#compare-saved-graphs) instead of a checkout.
 
 Threatmap parses each revision with the `.threatmap.toml` that revision carries, or with `--conventions` for both. It judges both revisions with base's `.threatmap-checks.toml` (or `--checks <file>`), so a pull request cannot weaken the rules that check it.
 

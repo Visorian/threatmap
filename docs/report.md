@@ -28,6 +28,12 @@ With `--base`, the report compares the merge base with head and takes the checks
 | `diff` | The changes between the merge base and head, as in `impact --strict --json`. |
 | `impact` | The rest of that command's output. The [verdict](impact.md#gate-a-pull-request) is `impact.gate.verdict`. |
 
+For two [saved graphs](impact.md#compare-saved-graphs), pass `--base-graph` and `--head-graph` in place of `--repo` and `--base`. The report has the same fields. `inputs.repos` holds the digest of each graph file in `graph_sha256`. `inputs.hidden_graph_sha256` is the digest of the third graph if it was used. `inputs.revisions.merge_base_verified` is `false`, because the caller chose the base.
+
+```nu
+threatmap report --base-graph base.graph --head-graph head.graph --external-model model.json --topology topology.json | save report.json
+```
+
 A report over one revision has no verdict. Require `checks.findings` to be `0`, and `checks.accepts_stale`, `checks.accepts_loose`, `model.gaps` and `gaps` to be empty.
 
 ## Gaps
@@ -40,8 +46,9 @@ A report over one revision has no verdict. Require `checks.findings` to be `0`, 
 | `model_missing` | The revision has no model at the path. |
 | `model_invalid` | The model cannot be read. |
 | `model_unavailable` | The run has no `--repo`, `--archive` or `--tree`. A saved graph holds neither the model nor the paths it maps. |
-| `mappings_unchecked` | The run has an external model and no `--repo`, `--archive` or `--tree`, so nothing shows whether the mapped paths exist. |
+| `mappings_unchecked` | The run has an external model and nothing that shows whether the mapped paths exist. It has no `--repo`, `--archive` or `--tree`, or `--target` names a commit that no saved graph holds. |
 | `evidence_unavailable` | An accept entry pins [evidence](evidence.md) that a saved graph does not hold, or in a repository the run does not load. |
+| `hidden_unknown` | The conventions of two saved graphs differ, and no [third graph](impact.md#when-the-conventions-differ) shows what the edit hides. |
 
 The codes for skipped files are `syntax_error`, `size_limit`, `symbolic_link`, `invalid_utf8`, `non_utf8_path`, `unparsed_middleware` and `other`.
 

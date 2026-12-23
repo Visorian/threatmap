@@ -13,14 +13,22 @@
       "required": ["repos", "checks", "threat_model"],
       "properties": {
         "revisions": {
-          "description": "Present with --base. The target supplies the checks and the model. The merge base is compared with head.",
+          "description": "Present with --base or two saved graphs. The target supplies the checks and the model. The merge base is compared with head.",
           "type": "object",
           "required": ["target", "merge_base", "head"],
           "properties": {
             "target": { "$ref": "common.v1.json#/$defs/revision" },
             "merge_base": { "$ref": "common.v1.json#/$defs/revision" },
-            "head": { "$ref": "common.v1.json#/$defs/revision" }
+            "head": { "$ref": "common.v1.json#/$defs/revision" },
+            "merge_base_verified": {
+              "description": "Present for saved graphs. The caller chose the base, and nothing shows that it is the merge base.",
+              "const": false
+            }
           }
+        },
+        "hidden_graph_sha256": {
+          "description": "The digest of the graph --hidden-graph read, or null without one that was used. Present for saved graphs.",
+          "anyOf": [{ "$ref": "common.v1.json#/$defs/sha256" }, { "type": "null" }]
         },
         "repos": {
           "type": "array",
@@ -43,7 +51,7 @@
                 }
               },
               "graph_sha256": {
-                "description": "The digest of the graph file --graph read, or null.",
+                "description": "The digest of the graph file the run read, or null.",
                 "anyOf": [{ "$ref": "common.v1.json#/$defs/sha256" }, { "type": "null" }]
               }
             }
@@ -131,15 +139,15 @@
         "required": ["code", "what"],
         "properties": {
           "code": {
-            "description": "graph_empty, inputs_skipped, checks_missing, model_missing, model_invalid, model_unavailable, mappings_unchecked or evidence_unavailable. Later versions can add codes.",
+            "description": "graph_empty, inputs_skipped, checks_missing, model_missing, model_invalid, model_unavailable, mappings_unchecked, evidence_unavailable or hidden_unknown. Later versions can add codes.",
             "type": "string"
           },
           "what": { "type": "string" }
         }
       }
     },
-    "impact": { "description": "Present with --base.", "$ref": "impact.v1.json", "required": ["gate"] },
-    "diff": { "description": "Present with --base.", "$ref": "diff.v1.json" }
+    "impact": { "description": "Present with --base or two saved graphs.", "$ref": "impact.v1.json", "required": ["gate"] },
+    "diff": { "description": "Present with --base or two saved graphs.", "$ref": "diff.v1.json" }
   },
   "dependentRequired": { "impact": ["diff"], "diff": ["impact"] }
 }

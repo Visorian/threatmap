@@ -50,6 +50,53 @@ Verify both revisions against the PR before using the evidence. Treat evidence a
 
 Check each flagged claim against the patch. When behavior changes intentionally, update the claim, mappings, and regression tests in the same PR. When the claim still holds, record why. Threatmap leaves the model untouched. With `--fail-on-new`, only new failing findings cause exit `1`. Handle `unknown` separately. Command errors, including missing Git history, exit `2`.
 
+## Compare saved graphs
+
+`diff`, `impact` and `report` can compare two graph files without a checkout and without Git. Write both with [`--comparison`](interface-graph.md#comparison-inputs), one at the merge base and one at head. They can come from a checkout, an archive or a directory.
+
+```nu
+threatmap graph --archive shop=base.tar.gz@4f1c0b9e2d7a83f56c1e09b3d7f25a3f9a0c5d7e --out base.graph --comparison
+threatmap graph --archive shop=head.tar.gz@9b3d7f25a3f9a0c5d7e4f1c0b9e2d7a83f56c1e0 --out head.graph --comparison --checks base-checks.toml
+threatmap impact --base-graph base.graph --head-graph head.graph --external-model model.json --strict --json
+```
+
+Here `base-checks.toml` is the `.threatmap-checks.toml` of the base, or an empty file if it has none. The first command reads the same file from the archive.
+
+The changes, findings, affected decisions and verdict equal those of a checkout. These points differ:
+
+- The caller chose the base. The files do not show how the commits are related, so Threatmap cannot verify that it is the merge base. The output says so, in JSON as `mergeBaseVerified: false`.
+- `impact` and `report` need `--external-model`, because a graph holds no threat model. Its history is not compared, as for any [external model](model.md#models-outside-the-repository).
+- `--repo`, `--base`, `--head`, `--conventions`, `--threat-model` and `--graph-out` do not apply.
+
+Threatmap exits `2` when a file has another format ID than this release, no comparison inputs, or inputs that [contradict each other](interface-graph.md#comparison-inputs). It also exits `2` when the repository names differ. The message names the file and the problem.
+
+### When the target has moved on
+
+With only two graphs, the base is also the target, and its checks judge both revisions. Threatmap never takes the policy from head. If the target branch has newer commits than the merge base, `impact` and `report` can take its tip and its checks:
+
+```nu
+threatmap impact --base-graph base.graph --head-graph head.graph --external-model model.json --target 7a83f56c1e09b3d7f25a3f9a0c5d7e4f1c0b9e2d --target-checks target-checks.toml --strict
+```
+
+`--target-checks` is the `.threatmap-checks.toml` the target commit carries, or an empty file if it has none. Write the graphs with this file as `--checks`. A PR can correct the count of an exception in these checks, as with a checkout.
+
+`--checks` replaces the policy instead. It is no file of the repository, so the PR cannot correct it. Do not pass the target's own checks this way, or a corrected count fails the gate.
+
+The graphs do not hold the paths of a newer target. `report` then lists `mappings_unchecked`.
+
+### When the conventions differ
+
+A checkout run also reads head with the conventions of the base, to find evidence that the edit hides. For saved graphs, write a third file and pass it as `--hidden-graph`:
+
+```nu
+threatmap graph --archive shop=head.tar.gz@9b3d7f25a3f9a0c5d7e4f1c0b9e2d7a83f56c1e0 --conventions base-conventions.toml --out hidden.graph --comparison --checks base-checks.toml
+threatmap diff --base-graph base.graph --head-graph head.graph --hidden-graph hidden.graph --fail-on-new
+```
+
+Use an empty file for `--conventions` if the base has no `.threatmap.toml`. Threatmap checks that the third graph is of the same repository and commit, holds the same files as head and used the conventions of the base. It exits `2` otherwise.
+
+Without the third graph, hidden evidence is unknown. The output says so, `--strict` gives the verdict `fail`, and `--fail-on-new` exits `1`.
+
 ## Gate a pull request
 
 Use `--strict` when every modeled boundary change needs a decision. It requires a readable model on the target, at least one required rule and a nonempty graph for every repository. Check `threatmap impact --help` for support in your installed build.

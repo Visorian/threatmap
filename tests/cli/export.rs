@@ -118,7 +118,7 @@ pub(crate) fn isolated(args: &[&str]) -> Command {
 
 /// `v` without what may differ between the ways to read one revision: what vouches for its
 /// commit. Returns how many values of `source` it removed.
-fn strip_source(v: &mut Value, source: &str) -> usize {
+pub(crate) fn strip_source(v: &mut Value, source: &str) -> usize {
     match v {
         Value::Object(map) => {
             let own = map.remove("revision_source");

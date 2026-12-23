@@ -640,12 +640,17 @@ pub fn load(files: &Files, sha: &str, file: Option<&str>) -> Result<Loaded> {
     from_blob(blob_at(files, sha, FILE)?, sha)
 }
 
+/// How [`from_blob`] cites the file the revision `sha` carries.
+pub fn cite(sha: &str) -> String {
+    format!("{FILE} at {sha}")
+}
+
 /// The conventions of the file `found` at revision `sha`, as [`blob_at`] reads it.
 pub fn from_blob(found: Option<(String, String)>, sha: &str) -> Result<Loaded> {
     let Some((blob, text)) = found else {
         return Ok(Loaded::default());
     };
-    let cite = format!("{FILE} at {sha}");
+    let cite = cite(sha);
     let conv = parse(&text, &cite)?;
     Ok(Loaded {
         conv,
