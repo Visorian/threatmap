@@ -58,6 +58,8 @@ mod model_json;
 mod report;
 #[path = "cli/routing.rs"]
 mod routing;
+#[path = "cli/topology.rs"]
+mod topology;
 #[path = "cli/zones.rs"]
 mod zones;
 

@@ -153,6 +153,7 @@ Otherwise it exits `0`, or `2` on an error.
 - `zones_uncovered` (present only when checks declare zones).
 - `rules` (findings from `[[rules]]`).
 - `accepts_stale`, `accepts_loose`, and `findings` (integer count of failing findings).
+- `topology` (present only with [`--topology`](topology.md)). It changes no finding and no exit code.
 
 Each section contains `count`, `unproven`, `items` (active findings), `accepted`, and (with `--baseline`) `baselined`.
 

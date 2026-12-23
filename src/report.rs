@@ -7,6 +7,7 @@ use crate::flows::{Repo, World, parse_db};
 use crate::graph::skip;
 use crate::model::{Review, Selection};
 use crate::sources::{self, Load, Source, split_rev};
+use crate::topology::{self, Topology};
 use crate::util::{Args, Spec};
 use crate::{diff, evidence};
 use anyhow::{Result, ensure};
@@ -32,7 +33,8 @@ pub fn document(kind: &str, mut body: Value) -> Value {
 const SPEC: Spec = Spec {
     usage: "usage: threatmap report <repositories> [--threat-model <path>|--external-model <path>]
                         [--checks <file>]
-                        [--conventions [<name>=]<file>] [--graph-out <file>]
+                        [--conventions [<name>=]<file>] [--topology <file>]
+                        [--graph-out <file>]
        threatmap report --repo [<name>=]<checkout> --base <target> [--head HEAD]
                         [--db|--graph [<name>=]<value> ...] [the options above]
   Prints one JSON document with the inputs and their digests, the coverage, the findings of
@@ -44,6 +46,8 @@ const SPEC: Spec = Spec {
   head, the checks at head, the impact and the gate verdict. The checks and the model come from
   the target.
   `gaps` lists what the report could not cover, such as a missing model or skipped files.
+  --topology adds the comparison of a declared topology to the checks, as `flows --check` does,
+  at head with --base.
   --graph-out also writes the graph of that repository, at head with --base, as `graph --out`
   does.
   Exits 0 when it wrote the report, whatever it found, and 2 on any error.",
@@ -59,6 +63,7 @@ const SPEC: Spec = Spec {
         "external-model",
         "conventions",
         "checks",
+        "topology",
         "graph-out",
     ],
     switches: &["strip-root"],
@@ -206,6 +211,14 @@ impl Parts {
         Ok(None)
     }
 
+    /// The declared topology among the inputs, and its comparison with `w` among the checks.
+    fn topology(&mut self, topology: Option<&Topology>, w: &World) {
+        if let Some(t) = topology {
+            self.doc["inputs"]["topology"] = json!({"source": t.source, "sha256": t.sha256});
+            self.doc["checks"]["topology"] = topology::compare(t, w).json(w);
+        }
+    }
+
     /// The accept entries whose evidence no graph of the run can check.
     fn evidence(&mut self, w: &World, checks: &Checks) {
         for what in evidence::unavailable(&w.repos, checks) {
@@ -226,6 +239,7 @@ pub fn run(raw: &[String]) -> Result<()> {
         }
         None => Ok(()),
     };
+    let topology = a.opt("topology").map(Topology::load).transpose()?;
     let mut parts = Parts::default();
     if let Some(target) = a.opt("base") {
         ensure!(
@@ -253,6 +267,7 @@ pub fn run(raw: &[String]) -> Result<()> {
         parts.doc.insert("impact".into(), impact.json()?);
         parts.doc.insert("diff".into(), c.diff_json());
         parts.doc.insert("checks".into(), c.checks_json());
+        parts.topology(topology.as_ref(), &c.head);
         graph_out(head)?;
     } else {
         ensure!(
@@ -284,6 +299,7 @@ pub fn run(raw: &[String]) -> Result<()> {
         parts
             .doc
             .insert("checks".into(), w.report_json(&findings, false));
+        parts.topology(topology.as_ref(), &w);
         if let Some((i, ..)) = first {
             graph_out(&w.repos[i])?;
         }

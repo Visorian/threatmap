@@ -7,7 +7,7 @@ threatmap report --repo shop=. | save report.json
 threatmap report --repo shop=. --base origin/main --head HEAD | save report.json
 ```
 
-With `--repo`, the report reads committed Git objects, so local edits stay out of it. For a single revision, it can also read [an archive or a directory](interface-graph.md#source-archives-and-directories) with `--archive` or `--tree`. The model comes from the first of these three options, at the revision that option names. Use `--threat-model` for another repository-relative path or `--external-model` for a [local model](model.md#models-outside-the-repository). `--checks`, `--conventions`, `--db` and `--graph` work as they do in [`flows`](interface-graph.md#graph-sources-and-repository-naming) and [`diff`](interface-graph.md#interface-diffs). `--graph-out shop.graph` also saves the graph of that repository, at head with `--base`.
+With `--repo`, the report reads committed Git objects, so local edits stay out of it. For a single revision, it can also read [an archive or a directory](interface-graph.md#source-archives-and-directories) with `--archive` or `--tree`. The model comes from the first of these three options, at the revision that option names. Use `--threat-model` for another repository-relative path or `--external-model` for a [local model](model.md#models-outside-the-repository). `--checks`, `--conventions`, `--db` and `--graph` work as they do in [`flows`](interface-graph.md#graph-sources-and-repository-naming) and [`diff`](interface-graph.md#interface-diffs). `--topology` adds a comparison with a [declared topology](topology.md) as `checks.topology`. `--graph-out shop.graph` also saves the graph of that repository, at head with `--base`.
 
 `report` exits `0` when it wrote the document and `2` on an error. Read the result from the document. An exit code of `0` says nothing about the findings.
 
@@ -15,7 +15,7 @@ With `--repo`, the report reads committed Git objects, so local edits stay out o
 
 | Field | Contents |
 | --- | --- |
-| `inputs` | The revision of each repository and its [`revision_source`](interface-graph.md#source-archives-and-directories), with the digests of its conventions, the checks files, the model and any graph files. Git object IDs are in `blob` and `object`. `external_model` holds the path, format and SHA-256 of an external model, and `threat_model` is then `null`. |
+| `inputs` | The revision of each repository and its [`revision_source`](interface-graph.md#source-archives-and-directories), with the digests of its conventions, the checks files, the model, the topology and any graph files. Git object IDs are in `blob` and `object`. `external_model` holds the path, format and SHA-256 of an external model, and `threat_model` is then `null`. |
 | `coverage` | The [input counters](interface-graph.md#input-coverage) of each repository. Each skipped file has a `path`, a stable `code` and the `reason` as text. |
 | `checks` | The document `flows --check --json` prints. |
 | `model` | The document `model --json` prints for the model, or `null`. |
@@ -57,6 +57,8 @@ Every JSON document names its `schema` and the `tool` that wrote it. `tool` hold
 | `impact --json` | `threatmap.impact/v1` | [impact.v1.json](schemas/impact.v1.json) |
 | `model --json` | `threatmap.model/v1` | [model.v1.json](schemas/model.v1.json) |
 | `report` | `threatmap.report/v1` | [report.v1.json](schemas/report.v1.json) |
+
+A file for `--topology` is a `threatmap.topology/v1` document, described by [topology.v1.json](schemas/topology.v1.json).
 
 The schemas share definitions in [common.v1.json](schemas/common.v1.json).
 

@@ -1,0 +1,77 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://raw.githubusercontent.com/Visorian/threatmap/main/docs/schemas/topology.v1.json",
+  "title": "The declared topology --topology reads",
+  "description": "Element IDs are unique, and so are connection IDs. Each connection names two elements of the file. Threatmap rejects a file that breaks these rules or this schema.",
+  "type": "object",
+  "required": ["schema", "elements", "connections"],
+  "additionalProperties": false,
+  "properties": {
+    "schema": { "const": "threatmap.topology/v1" },
+    "elements": { "type": "array", "items": { "$ref": "#/$defs/element" } },
+    "connections": { "type": "array", "items": { "$ref": "#/$defs/connection" } }
+  },
+  "$defs": {
+    "text": {
+      "description": "Text without control characters or spaces around it.",
+      "type": "string",
+      "pattern": "^[^\\s\\u0000-\\u001f\\u007f-\\u009f]([^\\u0000-\\u001f\\u007f-\\u009f]*[^\\s\\u0000-\\u001f\\u007f-\\u009f])?$"
+    },
+    "element": {
+      "type": "object",
+      "required": ["id", "kind"],
+      "additionalProperties": false,
+      "properties": {
+        "id": { "$ref": "#/$defs/text" },
+        "kind": { "enum": ["service", "entry_point", "data_store", "external_system"] },
+        "graph_name": {
+          "description": "The service ID or gateway name in the graph, when it is not id.",
+          "$ref": "#/$defs/text"
+        },
+        "repo": {
+          "description": "The repository that holds the service or gateway, by its name in the run.",
+          "$ref": "#/$defs/text"
+        },
+        "source": {
+          "description": "Where the element is declared.",
+          "$ref": "#/$defs/text"
+        }
+      },
+      "if": { "properties": { "kind": { "enum": ["data_store", "external_system"] } } },
+      "then": { "properties": { "graph_name": false, "repo": false } }
+    },
+    "connection": {
+      "type": "object",
+      "required": ["id", "from", "to"],
+      "additionalProperties": false,
+      "properties": {
+        "id": { "$ref": "#/$defs/text" },
+        "from": { "description": "The ID of the calling element.", "$ref": "#/$defs/text" },
+        "to": { "description": "The ID of the called element.", "$ref": "#/$defs/text" },
+        "protocol": { "$ref": "#/$defs/text" },
+        "port": { "type": "integer", "minimum": 1, "maximum": 65535 },
+        "methods": {
+          "description": "The HTTP methods it allows. Every method without it.",
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": { "enum": ["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"] }
+        },
+        "paths": {
+          "description": "The path templates it allows. {name} is one segment and a final {...name} any number of them. Every path without it.",
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "pattern": "^/$|^(/([^/{}\\[\\]*?#\\s:][^/{}\\[\\]*?#\\s]*|\\{[A-Za-z0-9_-]+\\}))+(/\\{\\.\\.\\.[A-Za-z0-9_-]+\\})?$|^/\\{\\.\\.\\.[A-Za-z0-9_-]+\\}$"
+          }
+        },
+        "source": {
+          "description": "Where the connection is declared.",
+          "$ref": "#/$defs/text"
+        }
+      }
+    }
+  }
+}

@@ -40,6 +40,7 @@ mod search;
 #[cfg(feature = "full")]
 mod snapshot;
 mod sources;
+mod topology;
 mod util;
 
 use std::process::ExitCode;
@@ -50,14 +51,14 @@ const USAGE: &str = "usage:
   threatmap ask --change \"description\" --db <workspace> [--budget 2000] [--json]
   threatmap mcp --db <workspace>   (MCP server on stdio; `threatmap mcp --help` shows how to register it)
   threatmap replay --db <workspace> --queries <queries.jsonl> --vectors <queries.bin> [--budget 2000]
-  threatmap flows <--db|--repo|--archive|--tree|--graph ...> [--from <selector>] [--to <selector>] [--check [--checks <file>] [--baseline <report>]] [--json]
+  threatmap flows <--db|--repo|--archive|--tree|--graph ...> [--from <selector>] [--to <selector>] [--check [--checks <file>] [--baseline <report>] [--topology <file>]] [--json]
   threatmap graph <--repo [<name>=]<checkout>[@<rev>]|--archive <file>@<commit>|--tree <directory>@<commit>> [--conventions <file>] [--out <file>]   (interface graph of a revision)
   threatmap diff --repo [<name>=]<checkout> --base <rev> [--head HEAD] [--checks <file>] [--db|--graph ...] [--json] [--fail-on-new]
   threatmap init --repo <checkout> [--out <directory>]
   threatmap model [--threat-model <path>] [--sync] [--repo <checkout>|--archive <file>@<commit>|--tree <directory>@<commit>] [--checks <file>] [--json]
-  threatmap diagram --repo [<name>=]<checkout> [--base <rev>] [--head HEAD] [--threat-model|--external-model <path>] --out <directory|file.svg|file.html> [--canvas <canvas.js>]
+  threatmap diagram --repo [<name>=]<checkout> [--base <rev>] [--head HEAD] [--threat-model|--external-model <path>] [--topology <file>] --out <directory|file.svg|file.html> [--canvas <canvas.js>]
   threatmap impact --repo [<name>=]<checkout> --base <target> [--head HEAD] [--threat-model|--external-model <path>] [--json] [--fail-on-new] [--strict]
-  threatmap report <--db|--repo|--archive|--tree|--graph ...> [--base <target> [--head HEAD]] [--threat-model|--external-model <path>] [--checks <file>] [--graph-out <file>]   (one JSON report)
+  threatmap report <--db|--repo|--archive|--tree|--graph ...> [--base <target> [--head HEAD]] [--threat-model|--external-model <path>] [--checks <file>] [--topology <file>] [--graph-out <file>]   (one JSON report)
   threatmap evidence <--repo|--archive|--tree ...> [--checks <file>] [--accept <id>]   (digests of accept entries' evidence)
   threatmap <corpus|queries|embed|eval> --flag value ...   (benchmark harness)
   threatmap --version
