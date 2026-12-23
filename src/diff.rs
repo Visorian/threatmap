@@ -15,6 +15,7 @@ use crate::conventions::{self, Loaded};
 use crate::flows::{Contract, HIDDEN, Item, Link, R, Repo, Report, Section, World, parse_db};
 use crate::graph::guard::implementations;
 use crate::graph::{Cite, Edge, Node, line_count};
+use crate::model::Selection;
 use crate::sources::{self, MAX_FILE_BYTES, repo_name, split_rev};
 use crate::util::{Args, Spec};
 use anyhow::{Result, bail};
@@ -1224,12 +1225,13 @@ impl Comparison {
         self.head.report_json(&self.findings, false)
     }
 
-    /// The impact on the target's model at `path`, with `strict` the gate's verdict, and whether
+    /// The impact on the external model or the target's, with `strict` the gate's verdict, and whether
     /// that verdict blocks.
-    pub(crate) fn impact(&self, path: &str, strict: bool) -> Result<(impact::Report, bool)> {
+    pub(crate) fn impact(&self, model: &Selection, strict: bool) -> Result<(impact::Report, bool)> {
         let d = self.diff();
         let new = self.new.iter().map(|(_, n)| n).sum();
-        let mut report = impact::report(&self.checkout, path, &self.target, &d, &self.groups, new)?;
+        let mut report =
+            impact::report(&self.checkout, model, &self.target, &d, &self.groups, new)?;
         let policy_edit = self.policy_edit.as_ref().map(|(b, h)| (b, h));
         let blocks = strict && report.enforce(&d, &self.checks, &self.findings, policy_edit);
         Ok((report, blocks))

@@ -94,11 +94,11 @@ fn acceptance_requires_a_real_decision_and_lapses_on_the_deadline() {
     );
 }
 
-const OVERVIEW: &str =
+pub(crate) const OVERVIEW: &str =
     "# Store\n\n## Scope\n\nExports\n\n## Assets\n\nOrders\n\n## Architecture\n\nArchive\n";
 const PAGE: &str = "docs/threat-model/TM-05-exports.md";
 
-fn decision() -> String {
+pub(crate) fn decision() -> String {
     LIVE.replace("### TM-05", "# TM-05")
         .replace("Status: active", "Summary: Keep an audit trail.\n\nStatus: active\n\n## Architecture")
         .replace("Flow: Shop to archive", "Zones: Store, archive\nContext: Orders only\nObserved behavior: Store sends one event.\n\n| From | To | Channel | Authority |\n| --- | --- | --- | --- |\n| Store | Archive | Queue | Service |\n\n## Requirements\n\nTM-05-R1: Keep one event per export.")

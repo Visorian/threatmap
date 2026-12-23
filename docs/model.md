@@ -92,6 +92,60 @@ threatmap flows --repo . --check
 
 `model` exits `0` for complete records, `1` for review gaps and `2` for errors such as invalid mapping syntax. Dates use `YYYY-MM-DD`. Deadlines fall at the start of the named UTC day. Threatmap flags future review dates, duplicate fields and overdue decisions. It cannot verify an approver's authority, the adequacy of a mitigation or the truth of a claim. For an existing [single-file model](impact.md#map-the-boundaries), pass `--threat-model docs/threat-model.md` explicitly. Only directory models support `--sync`.
 
+## Models as JSON
+
+`model --json` prints the whole model as `threatmap.model/v1`. Every option that takes a model also reads such a file if its name ends in `.json`.
+
+```nu
+threatmap model --repo . --json | save model.json
+threatmap model --repo . --threat-model model.json
+```
+
+To write one by hand or from another system, follow `#/$defs/input` in the [schema](schemas/model.v1.json). This is a complete model with gaps:
+
+```json
+{
+  "schema": "threatmap.model/v1",
+  "structured": true,
+  "source": "https://wiki.example/orders",
+  "overview": "## Scope\n\nOrder exports\n\n## Assets\n\nOrder history\n\n## Architecture\n\nOne worker\n",
+  "sections": [
+    {
+      "id": "TM-05",
+      "title": "Audit destinations",
+      "flows": [
+        { "from": "Export worker", "to": "Audit archive", "channel": "Event queue", "authority": "Publisher role" }
+      ],
+      "code": ["src/orders/export/**"],
+      "fields": {
+        "Status": "draft",
+        "TM-05-C1": "Restrict the publisher role to destinations in the logging inventory."
+      }
+    }
+  ]
+}
+```
+
+- `structured` is `true` for the directory format and `false` for a single file. It selects the ID rules and gap checks of that format.
+- `fields` holds the named fields and numbered entries. `prose` holds the rest of a decision's Markdown, and `overview` the text around the decisions.
+- `source` says where the overview or a decision is maintained. Gaps and evidence cite it. Without one they cite the JSON file.
+- Threatmap ignores the exported `tool`, `date` and `gaps` and the `rules` of a section. It rejects other schema versions, unknown or repeated fields and invalid mappings with exit `2`.
+- A model may hold 256,000 bytes of text and a structured one 63 decisions. The JSON file may have 8,192,000 bytes.
+
+An export leaves out the generated diagrams, so it never reports them as stale. `--sync` works on Markdown directories only.
+
+## Models outside the repository
+
+`impact`, `diagram` and `report` read the model from a revision. Pass `--external-model` to use a local Markdown directory, Markdown file or JSON file instead.
+
+```nu
+threatmap impact --repo . --base origin/main --head HEAD --external-model ../policy/model.json
+```
+
+Threatmap trusts this model as it trusts a `--checks` file, so keep it out of reach of the pull request. It never falls back to a local file when the revision has no model at `--threat-model`. The output records the path, the format and the SHA-256.
+
+The repository has no history of an external model. `impact` reports `modelChanged` as `null` and adds a line that says its changes are not compared. This alone does not fail `--strict`.
+
 ## Standards alignment
 
 | Guidance | Evidence to keep |

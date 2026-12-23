@@ -60,7 +60,7 @@
           }
         },
         "threat_model": {
-          "description": "Null when the run has no checkout to read a model from.",
+          "description": "Null when the run has no checkout to read a model from, or an external model.",
           "type": ["object", "null"],
           "required": ["path", "repo", "revision", "object"],
           "properties": {
@@ -72,6 +72,10 @@
               "anyOf": [{ "$ref": "common.v1.json#/$defs/revision" }, { "type": "null" }]
             }
           }
+        },
+        "external_model": {
+          "description": "Present with --external-model.",
+          "$ref": "common.v1.json#/$defs/external_model"
         }
       }
     },
@@ -117,7 +121,7 @@
         "required": ["code", "what"],
         "properties": {
           "code": {
-            "description": "graph_empty, inputs_skipped, checks_missing, model_missing, model_invalid, model_unavailable or evidence_unavailable. Later versions can add codes.",
+            "description": "graph_empty, inputs_skipped, checks_missing, model_missing, model_invalid, model_unavailable, mappings_unchecked or evidence_unavailable. Later versions can add codes.",
             "type": "string"
           },
           "what": { "type": "string" }

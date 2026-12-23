@@ -1,7 +1,8 @@
 //! A model is an index and one decision per file. Never follow links or read
 //! working files when the caller asks about a particular revision.
-use super::{Section, parse, views};
+use super::{Local, Model, Origin, Section, document, parse, views};
 use crate::checkout::{self, Blob};
+use crate::util;
 use anyhow::{Context, Result, bail, ensure};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -13,6 +14,8 @@ pub(crate) const SCOPE_PROMPT: &str =
     "Which deployments, identities and trust assumptions does the model cover?";
 pub(crate) const ASSETS_PROMPT: &str =
     "Identify the data owners, sensitivity, retention period and deletion policy.";
+/// The bytes a whole model may hold.
+pub(super) const BUDGET: u64 = 256_000;
 type Pages = BTreeMap<String, String>;
 
 pub(crate) fn validate_path(path: &str) -> Result<()> {
@@ -24,7 +27,7 @@ pub(crate) fn validate_path(path: &str) -> Result<()> {
     Ok(())
 }
 
-fn file_id(name: &str) -> Result<&str> {
+pub(super) fn file_id(name: &str) -> Result<&str> {
     let bad = || format!("expected TM-01.md or TM-01-title.md, got {name:?}");
     let stem = name.strip_suffix(".md").with_context(bad)?;
     let mut parts = stem.strip_prefix("TM-").with_context(bad)?.split('-');
@@ -42,11 +45,8 @@ fn file_id(name: &str) -> Result<&str> {
     Ok(&stem[..3 + digits.len()])
 }
 
-fn directory(path: &str, files: &Pages, gaps: &mut Vec<String>) -> Result<Vec<Section>> {
-    let readme = files
-        .get(INDEX)
-        .with_context(|| format!("missing {path}/{INDEX}"))?;
-    let overview = views::authored(readme, true)?;
+/// Requires the headings of the overview at `source` and finds the ones without an answer.
+pub(super) fn check_overview(overview: &str, source: &str, gaps: &mut Vec<String>) -> Result<()> {
     let mut fence = super::Fence::default();
     let mut headings = BTreeMap::new();
     let mut answered = None;
@@ -63,15 +63,25 @@ fn directory(path: &str, files: &Pages, gaps: &mut Vec<String>) -> Result<Vec<Se
             *value = true;
         }
     }
-    ensure!(fence.0.is_none(), "unclosed code fence in {path}/{INDEX}");
+    ensure!(fence.0.is_none(), "unclosed code fence in {source}");
     for heading in ["## Scope", "## Assets", "## Architecture"] {
         let answered = headings
             .get(heading)
-            .with_context(|| format!("{path}/{INDEX} needs {heading}"))?;
+            .with_context(|| format!("{source} needs {heading}"))?;
         if !answered {
-            gaps.push(format!("{path}/{INDEX} needs an answer under {heading}"));
+            gaps.push(format!("{source} needs an answer under {heading}"));
         }
     }
+    Ok(())
+}
+
+fn directory(path: &str, files: &Pages, gaps: &mut Vec<String>) -> Result<Model> {
+    let index = format!("{path}/{INDEX}");
+    let readme = files
+        .get(INDEX)
+        .with_context(|| format!("missing {index}"))?;
+    let overview = views::authored(readme, true)?;
+    check_overview(overview, &index, gaps)?;
     let mut seen = BTreeSet::new();
     let mut sections = Vec::new();
     for (name, body) in files {
@@ -81,16 +91,36 @@ fn directory(path: &str, files: &Pages, gaps: &mut Vec<String>) -> Result<Vec<Se
         let id = file_id(name)?;
         ensure!(seen.insert(id), "duplicate decision {id} in {path}");
         let source = format!("{path}/{name}");
-        let mut decisions = parse(views::authored(body, false)?, &source, true)
+        let (mut decisions, before) = parse(views::authored(body, false)?, &source, true)
             .with_context(|| format!("parse {source}"))?;
         ensure!(
             decisions.len() == 1 && decisions[0].id == id,
             "{source} must contain exactly one # {id} Title heading"
         );
+        decisions[0].prose.insert_str(0, &before);
         sections.append(&mut decisions);
     }
     ensure!(!sections.is_empty(), "no decisions in {path}");
-    Ok(sections)
+    Ok(Model {
+        structured: true,
+        source: index,
+        overview: overview.to_owned(),
+        sections,
+    })
+}
+
+/// A model in one Markdown or JSON file.
+fn file(path: &str, text: &str, gaps: &mut Vec<String>) -> Result<Model> {
+    if document::is_json(path) {
+        return document::read(path, text, gaps);
+    }
+    let (sections, overview) = parse(text, path, false)?;
+    Ok(Model {
+        structured: false,
+        source: path.to_owned(),
+        overview,
+        sections,
+    })
 }
 
 fn render(files: &Pages, sections: &[Section]) -> Result<Pages> {
@@ -103,11 +133,11 @@ fn render(files: &Pages, sections: &[Section]) -> Result<Pages> {
 }
 
 pub(crate) fn render_directory(files: &Pages) -> Result<Pages> {
-    render(files, &directory(DEFAULT, files, &mut Vec::new())?)
+    render(files, &directory(DEFAULT, files, &mut Vec::new())?.sections)
 }
 
 pub(crate) fn at(repo: &str, rev: &str, path: &str) -> Result<Option<Vec<Section>>> {
-    Ok(read_at(repo, rev, path, &mut Vec::new())?.map(|(sections, _)| sections))
+    Ok(read_at(repo, rev, path, &mut Vec::new())?.map(|(model, _)| model.sections))
 }
 
 /// The model at `rev`, with the gaps [`local`] finds in a directory of working files.
@@ -116,16 +146,16 @@ pub(super) fn review_at(
     rev: &str,
     path: &str,
     gaps: &mut Vec<String>,
-) -> Result<Option<Vec<Section>>> {
-    let Some((sections, pages)) = read_at(repo, rev, path, gaps)? else {
+) -> Result<Option<Model>> {
+    let Some((model, pages)) = read_at(repo, rev, path, gaps)? else {
         return Ok(None);
     };
     if !pages.is_empty() {
-        for name in stale(&pages, &sections)?.keys() {
+        for name in stale(&pages, &model.sections)?.keys() {
             gaps.push(stale_gap(path, name));
         }
     }
-    Ok(Some(sections))
+    Ok(Some(model))
 }
 
 /// Fetch the model in two Git processes regardless of the number of decisions.
@@ -135,7 +165,7 @@ fn read_at(
     rev: &str,
     path: &str,
     gaps: &mut Vec<String>,
-) -> Result<Option<(Vec<Section>, Pages)>> {
+) -> Result<Option<(Model, Pages)>> {
     validate_path(path)?;
     let listed = checkout::git_bytes(
         repo,
@@ -161,7 +191,11 @@ fn read_at(
         );
         let oid = parts.next().context("missing model object ID")?;
         let size = parts.next().context("missing model size")?.parse::<u64>()?;
-        budget(name, size, blobs.len(), &mut total)?;
+        if name == path && document::is_json(path) {
+            document::bounded(path, size)?;
+        } else {
+            budget(name, size, blobs.len(), &mut total)?;
+        }
         blobs.push(Blob {
             path: name.to_owned(),
             oid: oid.to_owned(),
@@ -178,7 +212,7 @@ fn read_at(
     for (blob, bytes) in blobs.iter().zip(checkout::read_blobs(repo, &blobs)?) {
         let text = String::from_utf8(bytes).with_context(|| format!("{} at {rev}", blob.path))?;
         if blob.path == path {
-            return Ok(Some((parse(&text, path, false)?, Pages::new())));
+            return Ok(Some((file(path, &text, gaps)?, Pages::new())));
         }
         let name = blob
             .path
@@ -204,13 +238,30 @@ fn budget(name: &str, size: u64, count: usize, total: &mut u64) -> Result<()> {
     ensure!(size <= 64_000, "{name} exceeds 64,000 bytes");
     *total += size;
     ensure!(
-        count < 64 && *total <= 256_000,
+        count < 64 && *total <= BUDGET,
         "model exceeds 64 files or 256,000 bytes"
     );
     Ok(())
 }
 
-pub(super) fn local(path: &str, sync: bool, gaps: &mut Vec<String>) -> Result<Vec<Section>> {
+/// The model a caller supplies in place of a revision's, within the limits of one.
+pub(super) fn external(path: &str) -> Result<Local> {
+    if let Ok(meta) = fs::metadata(path)
+        && meta.is_file()
+        && !document::is_json(path)
+    {
+        budget(path, meta.len(), 0, &mut 0)?;
+    }
+    local(path, false)
+}
+
+pub(super) fn local(path: &str, sync: bool) -> Result<Local> {
+    let mut gaps = Vec::new();
+    let origin = |format, sha256| Origin {
+        path: path.to_owned(),
+        format,
+        sha256,
+    };
     // A trailing slash makes lstat follow a terminal directory symlink on Unix.
     let normalized: std::path::PathBuf = Path::new(path).components().collect();
     let root = normalized.as_path();
@@ -231,8 +282,20 @@ pub(super) fn local(path: &str, sync: bool, gaps: &mut Vec<String>) -> Result<Ve
         .with_context(|| format!("read {path}"))?;
     if meta.is_file() {
         ensure!(!sync, "--sync requires a model directory");
-        let text = fs::read_to_string(root)?;
-        return parse(&text, path, false).with_context(|| format!("parse {path}"));
+        let json = document::is_json(path);
+        if json {
+            document::bounded(path, meta.len())?;
+        }
+        let text = fs::read_to_string(root).with_context(|| format!("read {path}"))?;
+        let model = file(path, &text, &mut gaps).with_context(|| format!("parse {path}"))?;
+        return Ok(Local {
+            origin: origin(
+                if json { "json" } else { "markdown" },
+                util::sha256(text.as_bytes()),
+            ),
+            model,
+            gaps,
+        });
     }
     ensure!(
         meta.is_dir(),
@@ -252,8 +315,8 @@ pub(super) fn local(path: &str, sync: bool, gaps: &mut Vec<String>) -> Result<Ve
         budget(&name, entry.metadata()?.len(), files.len(), &mut total)?;
         files.insert(name, fs::read_to_string(entry.path())?);
     }
-    let sections = directory(path, &files, gaps)?;
-    for (name, text) in stale(&files, &sections)? {
+    let model = directory(path, &files, &mut gaps)?;
+    for (name, text) in stale(&files, &model.sections)? {
         if sync {
             let dest = root.join(&name);
             ensure!(
@@ -265,5 +328,10 @@ pub(super) fn local(path: &str, sync: bool, gaps: &mut Vec<String>) -> Result<Ve
             gaps.push(stale_gap(path, &name));
         }
     }
-    Ok(sections)
+    let parts = files.iter().flat_map(|(name, text)| [name, text]);
+    Ok(Local {
+        origin: origin("markdown", util::fields_digest(parts.map(String::as_str))),
+        model,
+        gaps,
+    })
 }

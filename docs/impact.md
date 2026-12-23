@@ -20,7 +20,9 @@ Use comma-separated, backtick-quoted paths relative to the repository root. A wh
 
 A [check](checks.md) can cite a decision or a numbered entry, for example `ref = "TM-01, TM-05-R1"`. When a finding for that rule changes, Threatmap flags the cited decisions. An expired check exception reopens the finding.
 
-Use `--threat-model policy/model` to select another repository-relative directory. For an existing single Markdown file, pass its path explicitly, for example `--threat-model policy/boundaries.md`. Each section in that format starts with a third-level heading such as `### CAP-1 Upload size` and uses the same mapping lines.
+Use `--threat-model policy/model` to select another repository-relative directory. For an existing single Markdown file, pass its path explicitly, for example `--threat-model policy/boundaries.md`. Each section in that format starts with a third-level heading such as `### CAP-1 Upload size` and uses the same mapping lines. A path that ends in `.json` holds an [exported model](model.md#models-as-json).
+
+Use `--external-model` for a [model outside the repository](model.md#models-outside-the-repository).
 
 ## Read the report
 

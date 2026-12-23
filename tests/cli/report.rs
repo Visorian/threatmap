@@ -25,9 +25,9 @@ expires = "9999-12-31"
 const MODEL: &str = "### AC-1 Access\nCode: `services/**`, `lib/**`\n";
 const MODEL_PATH: &str = "docs/threat-model";
 
-/// The JSON Schema for the document's kind accepts it. The `ci` shell of flake.nix provides the
-/// validator. Elsewhere only the schema's name is checked.
-fn valid(kind: &str, doc: &Value) {
+/// What the schema at a path under `docs/schemas` finds wrong with a document. The `ci` shell of
+/// flake.nix provides the validator. Elsewhere this is none.
+pub(crate) fn schema_errors(schema: &str, doc: &Value) -> Option<String> {
     const VALIDATE: &str = r#"
 import json, pathlib, sys
 from jsonschema import Draft202012Validator
@@ -37,20 +37,17 @@ for s in schemas:
     Draft202012Validator.check_schema(s)
 registry = Registry().with_contents((s["$id"], s) for s in schemas)
 doc = json.load(sys.stdin)
-schema = next(s for s in schemas if s.get("properties", {}).get("schema", {}).get("const") == doc["schema"])
+base = next(s["$id"] for s in schemas).rsplit("/", 1)[0]
+schema = {"$ref": f"{base}/{sys.argv[2]}"}
 errors = [f"{e.json_path}: {e.message[:300]}" for e in Draft202012Validator(schema, registry=registry).iter_errors(doc)]
-sys.exit("\n".join(errors) or 0)
+print("\n".join(errors))
 "#;
-    assert_eq!(doc["schema"], format!("threatmap.{kind}/v1"));
-    assert_eq!(doc["tool"]["name"], "threatmap");
-    assert_eq!(doc["tool"]["version"], env!("CARGO_PKG_VERSION"));
-    let Some(python) = std::env::var_os("JSON_SCHEMA_PYTHON") else {
-        return;
-    };
+    let python = std::env::var_os("JSON_SCHEMA_PYTHON")?;
     let schemas = concat!(env!("CARGO_MANIFEST_DIR"), "/docs/schemas");
     let mut child = Command::new(python)
-        .args(["-I", "-c", VALIDATE, schemas])
+        .args(["-I", "-c", VALIDATE, schemas, schema])
         .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
@@ -58,13 +55,23 @@ sys.exit("\n".join(errors) or 0)
     let out = child.wait_with_output().unwrap();
     assert!(
         out.status.success(),
-        "{kind}: {}",
+        "{schema}: {}",
         String::from_utf8_lossy(&out.stderr)
     );
+    Some(String::from_utf8(out.stdout).unwrap().trim().to_owned())
+}
+
+/// The JSON Schema for the document's kind accepts it.
+pub(crate) fn valid(kind: &str, doc: &Value) {
+    assert_eq!(doc["schema"], format!("threatmap.{kind}/v1"));
+    assert_eq!(doc["tool"]["name"], "threatmap");
+    assert_eq!(doc["tool"]["version"], env!("CARGO_PKG_VERSION"));
+    let errors = schema_errors(&format!("{kind}.v1.json"), doc).unwrap_or_default();
+    assert_eq!(errors, "", "{kind}");
 }
 
 /// The document a command prints from the checkout `repo`, whatever it exits with.
-fn doc(repo: &Path, args: &[&str]) -> Value {
+pub(crate) fn doc(repo: &Path, args: &[&str]) -> Value {
     let out = plain(args).current_dir(repo).output().unwrap();
     serde_json::from_slice(&out.stdout)
         .unwrap_or_else(|e| panic!("{args:?}: {e}: {}", String::from_utf8_lossy(&out.stderr)))
@@ -77,7 +84,7 @@ fn report(repo: &Path, args: &[&str]) -> Value {
     serde_json::from_slice(&run(c).stdout).unwrap()
 }
 
-fn digest(bytes: &[u8]) -> String {
+pub(crate) fn digest(bytes: &[u8]) -> String {
     use sha2::{Digest, Sha256};
     let hash = Sha256::digest(bytes);
     hash.iter().map(|b| format!("{b:02x}")).collect()
@@ -89,7 +96,7 @@ fn gaps(r: &Value) -> Vec<&str> {
 }
 
 /// Two services whose policy and model find nothing.
-fn clean_shop(repo: &Path) -> String {
+pub(crate) fn clean_shop(repo: &Path) -> String {
     init(repo, CONVENTIONS);
     for name in ["plaza", "vault"] {
         service(repo, name);

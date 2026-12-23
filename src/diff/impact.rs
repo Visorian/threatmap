@@ -1,10 +1,11 @@
-//! Map a PR's interface changes and paths to the target branch's threat model.
+//! Map a PR's interface changes and paths to the target branch's threat model, or to one the
+//! caller supplies.
 //! An affected section calls for review. Strict mode enforces that review in CI.
 use super::{Diff, Group};
 use crate::checkout::git_bytes;
 use crate::checks::Checks;
 use crate::conventions::glob;
-use crate::model::{self, Section};
+use crate::model::{self, Origin, Section, Selection};
 use crate::util::{Args, Spec};
 use anyhow::{Context, Result, ensure};
 use serde::Serialize;
@@ -13,10 +14,12 @@ use std::process::ExitCode;
 
 const SPEC: Spec = Spec {
     usage: "usage: threatmap impact --repo [<name>=]<checkout> --base <target> [--head HEAD]
-                        [--threat-model <path>] [--conventions <file>] [--checks <file>]
+                        [--threat-model <path>|--external-model <path>]
+                        [--conventions <file>] [--checks <file>]
                         [--db|--graph [<name>=]<value> ...] [--json] [--fail-on-new] [--strict]
-  Compare the merge base to head. Read the repository-relative Markdown model from
-  the target revision (default docs/threat-model). Map Code: and optional Tests:
+  Compare the merge base to head. Read the repository-relative Markdown or .json model
+  from the target revision (default docs/threat-model). --external-model reads a local one
+  instead, like --checks, and does not compare its changes. Map Code: and optional Tests:
   lists of backtick-quoted path globs. Changed rule findings also match IDs by ref.
   Prints review evidence. --json includes every affected section and a bounded
   evidence list for a PR reviewer. --fail-on-new uses the same exit codes as diff.
@@ -28,6 +31,7 @@ const SPEC: Spec = Spec {
         "base",
         "head",
         "threat-model",
+        "external-model",
         "conventions",
         "checks",
         "db",
@@ -41,11 +45,10 @@ pub fn run(raw: &[String]) -> Result<ExitCode> {
     let Some(a) = Args::parse(raw, &SPEC)? else {
         return Ok(ExitCode::SUCCESS);
     };
-    let path = a.opt("threat-model").unwrap_or(model::DEFAULT);
-    model::validate_path(path)?;
+    let model = Selection::parse(&a)?;
     let strict = a.switch("strict");
     let c = super::compare(&a, true)?;
-    let (report, review) = c.impact(path, strict)?;
+    let (report, review) = c.impact(&model, strict)?;
     if a.switch("json") {
         let mut output = report.json()?;
         if strict {
@@ -77,7 +80,10 @@ pub(crate) struct Report {
     merge_base: String,
     head: String,
     threat_model: String,
-    model_changed: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    external_model: Option<Origin>,
+    /// None for an external model, whose earlier version is unknown.
+    model_changed: Option<bool>,
     model_sections: BTreeSet<String>,
     state: &'static str,
     evidence: Vec<String>,
@@ -172,7 +178,10 @@ impl Report {
             "{} ({}) {}..{}",
             self.repo, self.state, self.merge_base, self.head
         );
-        println!("Model {} at {}", self.threat_model, self.base);
+        match &self.external_model {
+            Some(origin) => println!("Using {origin}"),
+            None => println!("Model {} at {}", self.threat_model, self.base),
+        }
         if let Some(gate) = &self.gate {
             println!("Gate {}", gate.verdict);
             for why in &gate.reasons {
@@ -225,12 +234,14 @@ fn bounded(line: &str) -> String {
 
 pub(super) fn report(
     repo: &str,
-    path: &str,
+    model: &Selection,
     target: &str,
     d: &Diff,
     groups: &[Group],
     new_findings: usize,
 ) -> Result<Report> {
+    let path = model.path();
+    let external = model.origin();
     let merge_base = &d.base.repos[0].revision;
     let head = &d.head.repos[0].revision;
     // A rename affects both paths, including moves out of a mapped directory.
@@ -252,14 +263,22 @@ pub(super) fn report(
     )?;
     let names = std::str::from_utf8(&bytes).context("a changed path is not UTF-8")?;
     let paths: Vec<_> = names.split_terminator('\0').collect();
-    let model_changed = paths.iter().any(|name| {
-        *name == path
-            || name
-                .strip_prefix(path)
-                .is_some_and(|suffix| suffix.starts_with('/'))
+    let model_changed = external.is_none().then(|| {
+        paths.iter().any(|name| {
+            *name == path
+                || name
+                    .strip_prefix(path)
+                    .is_some_and(|suffix| suffix.starts_with('/'))
+        })
     });
     let mut evidence = Vec::new();
-    let model_sections = if model_changed {
+    if external.is_some() {
+        evidence.push(format!(
+            "Changes to the external model {path} are not compared."
+        ));
+    }
+    let edited = model_changed == Some(true);
+    let model_sections = if edited {
         evidence.push(format!(
             "The PR changes {path}. Review it against the target model."
         ));
@@ -270,8 +289,9 @@ pub(super) fn report(
     } else {
         BTreeSet::new()
     };
-    let mapped =
-        model::at(repo, target, path).and_then(|model| model.context("model absent on the target"));
+    let mapped = model
+        .sections(repo, target)
+        .and_then(|model| model.context("model absent on the target"));
     let unknown = mapped.is_err();
     let mut sections = mapped.unwrap_or_else(|e| {
         evidence.push(format!("Mapping unavailable for {path} ({e})."));
@@ -302,6 +322,7 @@ pub(super) fn report(
     let mut outside_target: BTreeSet<_> = model_sections.iter().map(String::as_str).collect();
     for s in &mut sections {
         outside_target.remove(s.id.as_str());
+        s.prose.clear(); // The report shows what a change affects, not the whole model.
         s.code = matching(&s.code);
         s.tests = matching(&s.tests);
         s.rules = refs
@@ -325,7 +346,7 @@ pub(super) fn report(
         "unknown"
     } else if changes.keys().any(|&k| k != "files") {
         "surface-changed"
-    } else if model_changed || !sections.is_empty() || !changes.is_empty() {
+    } else if edited || !sections.is_empty() || !changes.is_empty() {
         "boundary-touched"
     } else {
         "none"
@@ -393,6 +414,7 @@ pub(super) fn report(
         merge_base: merge_base.clone(),
         head: head.clone(),
         threat_model: path.into(),
+        external_model: external.cloned(),
         model_changed,
         model_sections,
         state,

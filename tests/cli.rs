@@ -50,6 +50,8 @@ mod matching;
 mod mcp;
 #[path = "cli/model.rs"]
 mod model;
+#[path = "cli/model_json.rs"]
+mod model_json;
 #[path = "cli/report.rs"]
 mod report;
 #[path = "cli/routing.rs"]

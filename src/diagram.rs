@@ -4,7 +4,7 @@ use crate::checks::{self, Class, Zone, zone_of};
 use crate::conventions::glob;
 use crate::flows::{Item, World, parse_db};
 use crate::graph::Cite;
-use crate::model::{self, Section};
+use crate::model::{self, Section, Selection};
 use crate::sources::{self, Load, Named, Source};
 use crate::util::{Args, Spec};
 use anyhow::{Context, Result, ensure};
@@ -19,13 +19,16 @@ const OVERVIEW: &str = "00-overview";
 
 const SPEC: Spec = Spec {
     usage: "usage: threatmap diagram --repo [<name>=]<checkout> [--head HEAD] [--base <rev>]
-                          [--threat-model <path>] [--conventions <file>] [--checks <file>]
-                          [--from <selector>] [--to <selector>] --out <directory|file.svg|file.html>
-                          [--canvas <canvas.js>]
+                          [--threat-model <path>|--external-model <path>]
+                          [--conventions <file>] [--checks <file>]
+                          [--from <selector>] [--to <selector>]
+                          --out <directory|file.svg|file.html> [--canvas <canvas.js>]
   Group services and gateways by trust zone, with route citations, check findings and
-  optional Markdown model sections on each connection. A model directory (default
+  optional model sections on each connection. A model directory (default
   docs/threat-model) adds declared overview and per-decision views to HTML and editable
-  exports. Read each revision's own policy. --from and --to select only observed flows.
+  exports. Read each revision's own policy. --external-model reads one local Markdown or
+  .json model for both sides instead and does not compare its changes. --from and --to
+  select only observed flows.
   --base adds a comparison against that revision.
   --out creates a new editable diagram-canvas directory. SVG and standalone HTML exports
   need Node 22+ and --canvas pointing at the diagram-canvas 1.8.0 release bundle.",
@@ -34,6 +37,7 @@ const SPEC: Spec = Spec {
         "head",
         "base",
         "threat-model",
+        "external-model",
         "conventions",
         "checks",
         "from",
@@ -66,8 +70,7 @@ pub fn run(raw: &[String]) -> Result<()> {
         rev.is_none() || a.opt("head").is_none(),
         "use either @rev or --head"
     );
-    let path = a.opt("threat-model").unwrap_or(model::DEFAULT);
-    model::validate_path(path)?;
+    let model = Selection::parse(&a)?;
     let filtered = a.opt("from").is_some() || a.opt("to").is_some();
     let read = |rev: &str| -> Result<Revision> {
         let sha = crate::checkout::resolve(checkout, rev)?;
@@ -89,20 +92,28 @@ pub fn run(raw: &[String]) -> Result<()> {
                 file: a.opt("checks"),
             },
         )?;
-        let sections = model::at(checkout, &sha, path)
-            .with_context(|| format!("{path} at {rev}"))?
+        let sections = model
+            .sections(checkout, &sha)
+            .with_context(|| format!("{} at {rev}", model.path()))?
             .unwrap_or_default();
         Ok(Revision {
-            observed: build(&a, &World::new(repos), &checks, &sections)?,
+            observed: build(&a, &World::new(repos), &checks, &model, &sections)?,
             declared: if filtered {
                 BTreeMap::new()
             } else {
-                declarations(&sections, &sha)
+                let from = match model.origin() {
+                    Some(origin) => format!("from {origin}"),
+                    None => format!("at {sha}"),
+                };
+                declarations(&sections, &from)
             },
         })
     };
     let head = read(a.opt("head").or(rev).unwrap_or("HEAD"))?;
-    let base = a.opt("base").map(read).transpose()?;
+    let mut base = a.opt("base").map(read).transpose()?;
+    if let Some(before) = base.as_mut().filter(|_| model.origin().is_some()) {
+        before.declared.clear(); // The same flows on both sides would pass for unchanged.
+    }
     let observed = !head.observed.empty() || base.as_ref().is_some_and(|b| !b.observed.empty());
     ensure!(
         observed || !head.declared.is_empty(),
@@ -176,13 +187,13 @@ struct Connection {
 
 // A declared endpoint can describe a whole group. Keep its label intact rather
 // than inferring a cross-product of calls or treating it as an observed service.
-fn declarations(model: &[Section], revision: &str) -> BTreeMap<String, Diagram> {
+fn declarations(model: &[Section], from: &str) -> BTreeMap<String, Diagram> {
     let mut views = BTreeMap::new();
-    let mut overview = Diagram::declared(format!("Declared architecture at {revision}"));
+    let mut overview = Diagram::declared(format!("Declared architecture {from}"));
     for s in model.iter().filter(|s| !s.flows.is_empty()) {
         let overview_label = format!("{} · {}", s.id, s.title);
         let citation = format!("{} {} ({}:{})", s.id, s.title, s.source, s.line);
-        let mut detail = Diagram::declared(format!("{citation} at {revision}"));
+        let mut detail = Diagram::declared(format!("{citation} {from}"));
         for (field, value) in &s.fields {
             detail
                 .notes
@@ -264,7 +275,13 @@ fn declarations(model: &[Section], revision: &str) -> BTreeMap<String, Diagram> 
     views
 }
 
-fn build(a: &Args, w: &World, checks: &checks::Checks, model: &[Section]) -> Result<Diagram> {
+fn build(
+    a: &Args,
+    w: &World,
+    checks: &checks::Checks,
+    selection: &Selection,
+    model: &[Section],
+) -> Result<Diagram> {
     let repo = &w.repos[0];
     let zones = checks.zones_of(a.opt("checks").is_none().then_some(&repo.name));
     let mut d = Diagram {
@@ -272,9 +289,7 @@ fn build(a: &Args, w: &World, checks: &checks::Checks, model: &[Section]) -> Res
         mapped: !model.is_empty(),
         ..Default::default()
     };
-    let path = a
-        .opt("threat-model")
-        .or_else(|| d.mapped.then_some(model::DEFAULT));
+    let path = (d.mapped || a.opt("threat-model").is_some()).then(|| selection.path());
     match path {
         None => d.notes.push_str("- No threat model supplied.\n"),
         Some(p) if model.is_empty() => d
@@ -283,6 +298,12 @@ fn build(a: &Args, w: &World, checks: &checks::Checks, model: &[Section]) -> Res
         Some(p) => d
             .notes
             .push_str(&format!("- Observed connections mapped to {}\n", line(p))),
+    }
+    if let Some(origin) = selection.origin() {
+        d.notes.push_str(&format!(
+            "- Using {}. Its changes are not compared.\n",
+            line(&origin.to_string())
+        ));
     }
     let filtered = a.opt("from").is_some() || a.opt("to").is_some();
     let mut selected = BTreeSet::new();
