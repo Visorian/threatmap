@@ -2163,3 +2163,46 @@ fn a_caller_with_a_syntax_error_is_pinned_and_a_comment_refers_to_nothing() {
         "{why}"
     );
 }
+
+#[test]
+fn a_tagged_template_counts_as_written_and_any_other_by_its_value() {
+    const PANEL: &str = "services/plaza/components/Panel.tsx";
+    let tmp = TempDir::new("evidence-tagged");
+    let (repo, base, _, checks) = pinned(&tmp, &[CALLERS]);
+    let digest = |call: &str| {
+        let source = format!("{IMPORT}\nexport const go = (x, y) => {call}\n");
+        let rev = change(&repo, &base, &[(PANEL, &source)]);
+        let (_, out) = evidence(&format!("{}@{rev}", p(&repo)), &checks, &[]);
+        assert!(
+            out.contains(&format!("#   {PANEL} shape: 1 reference at line 2\n")),
+            "{call}: {out}"
+        );
+        let line = out.lines().find(|l| l.starts_with("evidence = "));
+        line.unwrap().to_string()
+    };
+    for (a, b) in [
+        (r"send(String.raw`\x{ff}`)", r"send(String.raw`\\x{ff}`)"),
+        (
+            r"send(String.raw`\x{ff}${x}`)",
+            r"send(String.raw`\\x{ff}${x}`)",
+        ),
+        (r"send(String.raw`a`)", r"send(String.raw`\x61`)"),
+        (r"send<Row>`\x{ff}`", r"send<Row>`\\x{ff}`"),
+        (r"send<Row>`${x}\x{ff}`", r"send<Row>`${x}\\x{ff}`"),
+        (r"send`a${x}`", r"send`a${y}`"),
+    ] {
+        assert_ne!(digest(a), digest(b), "{a} and {b}");
+    }
+    for (a, b) in [
+        (r"send<Row>`\x61${x}`", r"send`\x61${ (x) }`"),
+        (
+            r"send(String.raw<Row>`\x{ff}`)",
+            r"send(String.raw`\x{ff}`)",
+        ),
+        (r"send`${`\x61`}`", r"send`${'a'}`"),
+        (r"send(`\x61`)", "send('a')"),
+        (r"send(`\x61${x}`)", "send(`a${x}`)"),
+    ] {
+        assert_eq!(digest(a), digest(b), "{a} and {b}");
+    }
+}

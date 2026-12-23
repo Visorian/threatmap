@@ -55,7 +55,7 @@ For evidence alone, Threatmap also parses test and fixture paths, oversized file
 Calls are hashed by argument shape rather than raw text:
 
 - Literals hash by value. `'a'`, `"a"`, and `` `a` `` produce the same value, `10` and `0xa` produce the same value, and array holes count by position.
-- Template strings preserve each substitution's shape.
+- Template strings preserve each substitution's shape. A tagged template also keeps its literal text as written, because a tag can read it raw: `` String.raw`\x61` `` and `` String.raw`a` `` differ.
 - Identifiers and member chains (`app`, `this.base`, `cfg.routes.a`) stay as written.
 - Objects preserve each key and its value's shape in source order. Arrays preserve elements. Calls preserve the callee and arguments.
 - Functions, arrow functions, and methods hash as `<fn/N>` (`N` being parameter count) without their bodies, except immediately invoked functions, whose bodies hash in full.

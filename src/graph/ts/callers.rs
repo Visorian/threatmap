@@ -1738,7 +1738,8 @@ fn binds_here(n: TsNode) -> bool {
 ///
 /// A string is its cooked value in double quotes, however it was quoted or escaped, and a
 /// template without substitutions too; a template with substitutions keeps its text and each
-/// substitution's shape. A number is `n:` and its value, so `10` and `0xa` are one, and a
+/// substitution's shape. The template of a tag keeps its escapes as written, which the tag can
+/// read. A number is `n:` and its value, so `10` and `0xa` are one, and a
 /// `BigInt` is `big:` and its value. A name or member chain (`a.b`, `this.x`, `a?.[k]`) is written
 /// as in the source. An object is its entries in order, `key:shape`, a key that is a string, a
 /// number or an identifier by the property name it gives, a shorthand property its key and a
@@ -1920,7 +1921,7 @@ fn quoted(s: &str, out: &mut String) {
     out.push_str(&serde_json::Value::String(s.to_string()).to_string());
 }
 
-/// The value string or template literal `n` spells, escapes read.
+/// The value string literal `n` spells, escapes read.
 fn cooked(src: &str, n: TsNode) -> String {
     let mut units: Vec<u16> = Vec::new();
     spelled(&src[n.start_byte() + 1..n.end_byte() - 1], &mut units);
@@ -1939,8 +1940,8 @@ fn spelled(raw: &str, out: &mut Vec<u16>) {
     out.extend(rest.encode_utf16());
 }
 
-/// The length of the escape sequence `s` starts with. A tagged template may hold one that spells
-/// nothing, such as `\x{`: its backslash and the character after it.
+/// The length of the escape sequence `s` starts with. One that spells nothing, such as `\x{`, which
+/// a module with a syntax error may hold, is its backslash and the character after it.
 fn escape_len(s: &str) -> usize {
     let hex = |r: Range<usize>| {
         let digits = s.get(r.clone())?;
@@ -1997,18 +1998,29 @@ fn escape(e: &str, out: &mut Vec<u16>) {
     }
 }
 
-/// Appends template `n`: as a string when it has no substitution, else its cooked text and
-/// each substitution's shape between backticks.
+/// Appends template `n`: as a string when it has no substitution, else its text and each
+/// substitution's shape between backticks. The text is cooked, but raw after a tag, which can
+/// read what an escape was written as.
 fn template(src: &str, n: TsNode, full: bool, out: &mut String) {
+    let tagged = n
+        .parent()
+        .is_some_and(|c| c.kind() == "call_expression" && c.field(F::Arguments) == Some(n));
+    let literal = |from: usize, to: usize| {
+        let raw = &src[from..to];
+        if tagged {
+            return raw.to_string();
+        }
+        let mut units: Vec<u16> = Vec::new();
+        spelled(raw, &mut units);
+        String::from_utf16_lossy(&units)
+    };
     if n.first_named().is_none() {
-        quoted(&cooked(src, n), out);
+        quoted(&literal(n.start_byte() + 1, n.end_byte() - 1), out);
         return;
     }
     let text = |from: usize, to: usize, out: &mut String| {
-        let mut units: Vec<u16> = Vec::new();
-        spelled(&src[from..to], &mut units);
         out.push_str(
-            &String::from_utf16_lossy(&units)
+            &literal(from, to)
                 .replace('\\', "\\\\")
                 .replace('`', "\\`")
                 .replace("${", "\\${"),
