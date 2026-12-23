@@ -2,9 +2,9 @@
 //! digest (see [`Ctx::references`]).
 
 use super::{
-    AUTO_IMPORTS, Binding, Ctx, Declared, Export, F, Field, ImportScope, Module, TYPE_LEVEL,
-    Target, bases, declaring, kids, lines, marked_type, module_bindings, normalize, resolve,
-    type_only, unquote, unquote_name,
+    AUTO_IMPORTS, Binding, Ctx, Declared, Export, F, ImportScope, Module, TYPE_LEVEL, Target, Tree,
+    TsNode, bases, declaring, kids, marked_type, module_bindings, normalize, resolve, type_only,
+    unquote, unquote_name,
 };
 use crate::graph::config::is_below;
 use crate::graph::{
@@ -15,7 +15,6 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt::Write as _;
 use std::ops::Range;
-use tree_sitter::Node as TsNode;
 
 /// How far a module passes the function on to the modules that import or load it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -103,9 +102,8 @@ pub(super) struct Head<'m> {
     loader: bool,
     /// Whether an identifier is spelled with an escape.
     escaped: bool,
-    /// The syntax errors of the tree, and the nodes it had to make up: what they span may hide
-    /// any way to the function.
-    errors: Vec<Range<usize>>,
+    /// Whether the module has a syntax error, which may hide any way to the function.
+    broken: bool,
     /// Whether the module re-exports all of a specifier it cannot follow.
     open: bool,
     /// Import and export statements that resolve, or name types alone: what they mention is no
@@ -225,7 +223,7 @@ struct Way<'m> {
 impl Head<'_> {
     /// Whether the module has a way to the function that only a mention of it can show.
     fn unsure(&self) -> bool {
-        !self.errors.is_empty()
+        self.broken
             || self.escaped
             || self.loader
             || self.open
@@ -407,7 +405,7 @@ impl<'m> Ctx<'m> {
                 v.kind(),
                 "parenthesized_expression" | "as_expression" | "satisfies_expression"
             ) {
-                let Some(x) = v.named_child(0) else {
+                let Some(x) = v.first_named() else {
                     return false;
                 };
                 v = x;
@@ -417,10 +415,9 @@ impl<'m> Ctx<'m> {
                 "arrow_function" | "function_expression" | "function" | "generator_function"
             )
         };
-        kids(module.tree().root_node()).into_iter().any(|st| {
+        kids(module.tree().root()).into_iter().any(|st| {
             let (d, default) = if st.kind() == "export_statement" {
-                let mut c = st.walk();
-                let default = st.children(&mut c).any(|k| k.kind() == "default");
+                let default = st.children().any(|k| k.kind() == "default");
                 (
                     st.field(F::Declaration).or_else(|| st.field(F::Value)),
                     default,
@@ -435,7 +432,7 @@ impl<'m> Ctx<'m> {
                         || (default && name == "default")
                 }
                 "lexical_declaration" => {
-                    d.child(0).is_some_and(|k| k.kind() == "const")
+                    d.children().next().is_some_and(|k| k.kind() == "const")
                         && kids(d).into_iter().any(|v| {
                             v.kind() == "variable_declarator"
                                 && v.field(F::Name)
@@ -484,14 +481,15 @@ impl<'m> Ctx<'m> {
 impl<'m> ImportScope<'_, 'm> {
     /// What module `m`'s statements and loads say, borrowing only its source text so the
     /// indexing tree can be dropped before the search.
-    pub(super) fn head(&self, m: usize, root: TsNode, tsconfigs: &TsConfigs) -> Head<'m> {
+    pub(super) fn head(&self, m: usize, tree: &Tree, tsconfigs: &TsConfigs) -> Head<'m> {
         let module = &self.mods[m];
         let src = module.src;
         let text = |n: TsNode| &src[n.byte_range()];
-        let mut h = Head::default();
-        if root.has_error() {
-            errors(root, src, &mut h.errors);
-        }
+        let mut h = Head {
+            broken: tree.is_broken(),
+            ..Head::default()
+        };
+        let root = tree.root();
         for st in kids(root) {
             if !matches!(st.kind(), "import_statement" | "export_statement") {
                 continue;
@@ -613,7 +611,7 @@ impl<'m> ImportScope<'_, 'm> {
         let mut stack = vec![root];
         while let Some(n) = stack.pop() {
             let kind = n.kind();
-            if TYPE_LEVEL.contains(&kind) || kind == "type_query" {
+            if TYPE_LEVEL.contains(&kind) {
                 continue;
             }
             stack.extend(kids(n));
@@ -622,7 +620,7 @@ impl<'m> ImportScope<'_, 'm> {
                     let Some(f) = n.field(F::Function) else {
                         continue;
                     };
-                    let arg = n.field(F::Arguments).and_then(|a| a.named_child(0));
+                    let arg = n.field(F::Arguments).and_then(|a| a.first_named());
                     match f.kind() {
                         "import" => load(&mut h, arg, n),
                         "identifier" if text(f) == "require" => load(&mut h, arg, n),
@@ -820,7 +818,7 @@ fn pattern_bindings<'t>(src: &'t str, n: Option<TsNode>) -> (Vec<(&'t str, Strin
         Some(n) if n.kind() == "object_pattern" => {
             let mut bound = Vec::new();
             let mut escapes = false;
-            for k in kids(n).into_iter().filter(|k| !k.is_extra()) {
+            for k in kids(n) {
                 match k.kind() {
                     "shorthand_property_identifier_pattern" => {
                         bound.push((text(k), text(k).to_string()));
@@ -860,22 +858,6 @@ fn pattern_bindings<'t>(src: &'t str, n: Option<TsNode>) -> (Vec<(&'t str, Strin
     }
 }
 
-/// Appends the ranges of the syntax errors and missing nodes below `n`.
-fn errors(n: TsNode, src: &str, out: &mut Vec<Range<usize>>) {
-    if n.is_error() || n.is_missing() {
-        // A missing node spans nothing, and what it ends may be cut short: its lines count.
-        let r = n.byte_range();
-        let start = src[..r.start].rfind('\n').map_or(0, |i| i + 1);
-        let end = src[r.end..].find('\n').map_or(src.len(), |i| r.end + i);
-        out.push(start..end);
-        return;
-    }
-    let mut c = n.walk();
-    for k in n.children(&mut c).filter(|k| k.has_error()) {
-        errors(k, src, out);
-    }
-}
-
 /// Whether module `m` exports through CommonJS: it refers to `module.exports` or to `exports`
 /// as a name it does not bind.
 fn commonjs(m: &Module) -> bool {
@@ -883,7 +865,7 @@ fn commonjs(m: &Module) -> bool {
         return false;
     }
     let bound = module_bindings(m);
-    let mut stack = vec![m.tree().root_node()];
+    let mut stack = vec![m.tree().root()];
     while let Some(n) = stack.pop() {
         if TYPE_LEVEL.contains(&n.kind()) {
             continue;
@@ -1072,7 +1054,7 @@ impl<'c, 'm> Search<'c, 'm> {
 
     /// Whether module `m`, whose escape-read text is `text`, mentions the function (see
     /// [`Ctx::references`]): a name it is exported under as a whole word, or one of the stems in
-    /// a specifier the module cannot follow or quoted in a syntax error.
+    /// a specifier the module cannot follow, or quoted anywhere in a module with a syntax error.
     fn mentioned(&self, m: usize, text: &str) -> bool {
         let h = &self.cx.heads[m];
         let src = self.cx.mods[m].src;
@@ -1081,7 +1063,7 @@ impl<'c, 'm> Search<'c, 'm> {
                 .iter()
                 .filter(|w| matches!(w.to, To::Unresolved | To::NonLiteral))
                 .any(|w| self.names_stem(w))
-            || h.errors.iter().any(|r| self.quotes_stem(&src[r.clone()]))
+            || (h.broken && self.quotes_stem(src))
     }
 
     /// Whether `text`, escapes read, quotes a module specifier of one of the stems.
@@ -1276,10 +1258,7 @@ impl<'c, 'm> Search<'c, 'm> {
             let t = unescape(&src[r.clone()]);
             self.names.iter().any(|w| has_word(&t, w))
         };
-        if h.errors
-            .iter()
-            .any(|r| names_in(r) || self.quotes_stem(&src[r.clone()]))
-        {
+        if h.broken && (names_in(&(0..src.len())) || self.quotes_stem(src)) {
             return opaque(Why::UnparsedFile);
         }
         if h.escaped {
@@ -1475,15 +1454,10 @@ impl<'c, 'm> Search<'c, 'm> {
             u.parent()
                 .is_some_and(|c| c.kind() == "call_expression" && same(c.field(F::Function), u))
         };
-        let mut stack = vec![module.tree().root_node()];
+        let mut stack = vec![module.tree().root()];
         while let Some(n) = stack.pop() {
             let kind = n.kind();
-            if n.is_extra()
-                || TYPE_LEVEL.contains(&kind)
-                || matches!(
-                    kind,
-                    "type_arguments" | "type_parameters" | "type_query" | "implements_clause"
-                )
+            if TYPE_LEVEL.contains(&kind)
                 || kind == "import_statement"
                 || (kind == "export_statement" && n.field(F::Source).is_some())
             {
@@ -1559,18 +1533,12 @@ impl<'c, 'm> Search<'c, 'm> {
         let mut body = Body {
             uses: HashMap::new(),
             free: BTreeSet::new(),
-            quiet: Vec::new(),
+            quiet: module.tree().comments().to_vec(),
         };
-        let mut stack = vec![module.tree().root_node()];
+        let mut stack = vec![module.tree().root()];
         while let Some(n) = stack.pop() {
             let kind = n.kind();
-            if n.is_extra()
-                || TYPE_LEVEL.contains(&kind)
-                || matches!(
-                    kind,
-                    "type_arguments" | "type_parameters" | "type_query" | "implements_clause"
-                )
-            {
+            if TYPE_LEVEL.contains(&kind) {
                 body.quiet.push(n.byte_range());
                 continue;
             }
@@ -1579,8 +1547,7 @@ impl<'c, 'm> Search<'c, 'm> {
             {
                 continue;
             }
-            let mut c = n.walk();
-            stack.extend(n.children(&mut c));
+            stack.extend(n.children());
             if !matches!(kind, "identifier" | "shorthand_property_identifier") {
                 continue;
             }
@@ -1610,7 +1577,7 @@ impl<'c, 'm> Search<'c, 'm> {
             let (how, at) = classify(src, n);
             body.uses.entry(name).or_default().push(Use {
                 at,
-                line: lines(n).0,
+                line: n.lines().0,
                 how,
             });
         }
@@ -1676,14 +1643,8 @@ fn unwrap_up(n: TsNode) -> TsNode {
     let same = |a: Option<TsNode>, b: TsNode| a.is_some_and(|x| x.id() == b.id());
     let mut e = n;
     while let Some(p) = e.parent() {
-        let first = same(p.named_child(0), e);
-        let last = same(
-            p.named_child_count()
-                .checked_sub(1)
-                .and_then(|i| u32::try_from(i).ok())
-                .and_then(|i| p.named_child(i)),
-            e,
-        );
+        let first = same(p.first_named(), e);
+        let last = same(p.named_children().last(), e);
         let wraps = match p.kind() {
             "parenthesized_expression" => true,
             "as_expression"
@@ -1771,16 +1732,6 @@ fn binds_here(n: TsNode) -> bool {
     }
 }
 
-/// Child kinds a shape leaves out: types.
-const TYPE_PARTS: [&str; 6] = [
-    "type_annotation",
-    "type_arguments",
-    "type_parameters",
-    "opt_type_annotation",
-    "asserts_annotation",
-    "type_predicate_annotation",
-];
-
 /// What a call records of node `n`, its argument list: its shape, which keeps names, structure,
 /// function arities and literal values by value, and leaves out function bodies, types,
 /// comments and whitespace.
@@ -1809,20 +1760,15 @@ fn shape(src: &str, n: TsNode) -> String {
 /// Appends the shape of `n` to `out` (see [`shape`]); `full` shapes function bodies too.
 fn shape_into(src: &str, n: TsNode, full: bool, out: &mut String) {
     let text = |x: TsNode| &src[x.byte_range()];
-    // `a?.b` and `a?.[k]` hold an `optional_chain` node, `f?.()` its bare token.
-    let optional = |x: TsNode| {
-        solid(x)
-            .iter()
-            .any(|k| matches!(k.kind(), "optional_chain" | "?."))
-    };
+    let optional = |x: TsNode| x.children().any(|k| k.kind() == "?.");
     let operand = match n.kind() {
         "parenthesized_expression"
         | "as_expression"
         | "satisfies_expression"
         | "non_null_expression"
         | "instantiation_expression"
-        | "spread_element" => solid(n).into_iter().find(|k| k.is_named()),
-        "type_assertion" => solid(n).into_iter().rfind(|k| k.is_named()),
+        | "spread_element" => n.first_named(),
+        "type_assertion" => n.named_children().last(),
         _ => None,
     };
     let two = |a: F, b: F| Some((n.field(a)?, n.field(b)?));
@@ -1869,7 +1815,13 @@ fn shape_into(src: &str, n: TsNode, full: bool, out: &mut String) {
         }
         ("string", ..) => quoted(&cooked(src, n), out),
         ("template_string", ..) => template(src, n, full, out),
+        ("jsx_string", ..) => quoted(&src[n.start_byte() + 1..n.end_byte() - 1], out),
         ("number", ..) => number(text(n), out),
+        ("regex", ..) => {
+            let (pattern, flags) = text(n)[1..].rsplit_once('/').unwrap_or_default();
+            let sep = if flags.is_empty() { "" } else { " " };
+            let _ = write!(out, "regex(/ {pattern} /{sep}{flags})");
+        }
         (
             "arrow_function"
             | "function_expression"
@@ -1887,7 +1839,7 @@ fn shape_into(src: &str, n: TsNode, full: bool, out: &mut String) {
         }
         ("method_definition", ..) if full => generic(src, n, full, out),
         ("method_definition", ..) => {
-            for k in solid(n) {
+            for k in n.children() {
                 if matches!(k.kind(), "get" | "set") {
                     out.push_str(k.kind());
                     out.push(' ');
@@ -1915,7 +1867,7 @@ fn unwrap_down(mut n: TsNode) -> TsNode {
             | "satisfies_expression"
             | "non_null_expression"
     ) {
-        match solid(n).into_iter().find(|k| k.is_named()) {
+        match n.first_named() {
             Some(e) => n = e,
             None => break,
         }
@@ -1971,14 +1923,39 @@ fn quoted(s: &str, out: &mut String) {
 /// The value string or template literal `n` spells, escapes read.
 fn cooked(src: &str, n: TsNode) -> String {
     let mut units: Vec<u16> = Vec::new();
-    for k in solid(n) {
-        match k.kind() {
-            "escape_sequence" => escape(&src[k.byte_range()], &mut units),
-            "string_fragment" => units.extend(src[k.byte_range()].encode_utf16()),
-            _ => {}
-        }
-    }
+    spelled(&src[n.start_byte() + 1..n.end_byte() - 1], &mut units);
     String::from_utf16_lossy(&units)
+}
+
+/// Appends the UTF-16 units the text `raw` between a literal's quotes spells.
+fn spelled(raw: &str, out: &mut Vec<u16>) {
+    let mut rest = raw;
+    while let Some(i) = rest.find('\\') {
+        out.extend(rest[..i].encode_utf16());
+        let (e, after) = rest[i..].split_at(escape_len(&rest[i..]));
+        escape(e, out);
+        rest = after;
+    }
+    out.extend(rest.encode_utf16());
+}
+
+/// The length of the escape sequence `s` starts with. A tagged template may hold one that spells
+/// nothing, such as `\x{`: its backslash and the character after it.
+fn escape_len(s: &str) -> usize {
+    let hex = |r: Range<usize>| {
+        let digits = s.get(r.clone())?;
+        (!digits.is_empty() && digits.bytes().all(|b| b.is_ascii_hexdigit())).then_some(r.end)
+    };
+    let mut chars = s[1..].chars();
+    let first = chars.next();
+    let whole = match (first, chars.next()) {
+        (Some('x'), _) => hex(2..4),
+        (Some('u'), Some('{')) => s.find('}').and_then(|end| Some(hex(3..end)? + 1)),
+        (Some('u'), _) => hex(2..6),
+        (Some('\r'), Some('\n')) => Some(3),
+        _ => None,
+    };
+    whole.unwrap_or(1 + first.map_or(0, char::len_utf8))
 }
 
 /// Appends the UTF-16 units escape sequence `e` spells.
@@ -2023,38 +2000,32 @@ fn escape(e: &str, out: &mut Vec<u16>) {
 /// Appends template `n`: as a string when it has no substitution, else its cooked text and
 /// each substitution's shape between backticks.
 fn template(src: &str, n: TsNode, full: bool, out: &mut String) {
-    let parts = solid(n);
-    if !parts.iter().any(|k| k.kind() == "template_substitution") {
+    if n.first_named().is_none() {
         quoted(&cooked(src, n), out);
         return;
     }
-    out.push('`');
-    let mut units: Vec<u16> = Vec::new();
-    let flush = |units: &mut Vec<u16>, out: &mut String| {
-        let s = String::from_utf16_lossy(units);
-        units.clear();
+    let text = |from: usize, to: usize, out: &mut String| {
+        let mut units: Vec<u16> = Vec::new();
+        spelled(&src[from..to], &mut units);
         out.push_str(
-            &s.replace('\\', "\\\\")
+            &String::from_utf16_lossy(&units)
+                .replace('\\', "\\\\")
                 .replace('`', "\\`")
                 .replace("${", "\\${"),
         );
     };
-    for k in parts {
-        match k.kind() {
-            "escape_sequence" => escape(&src[k.byte_range()], &mut units),
-            "string_fragment" => units.extend(src[k.byte_range()].encode_utf16()),
-            "template_substitution" => {
-                flush(&mut units, out);
-                out.push_str("${");
-                if let Some(e) = solid(k).into_iter().find(|e| e.is_named()) {
-                    shape_into(src, e, full, out);
-                }
-                out.push('}');
-            }
-            _ => {}
+    out.push('`');
+    let mut from = n.start_byte() + 1;
+    for k in n.named_children() {
+        text(from, k.start_byte(), out);
+        out.push_str("${");
+        if let Some(e) = k.first_named() {
+            shape_into(src, e, full, out);
         }
+        out.push('}');
+        from = k.end_byte();
     }
-    flush(&mut units, out);
+    text(from, n.end_byte() - 1, out);
     out.push('`');
 }
 
@@ -2106,16 +2077,10 @@ fn number(t: &str, out: &mut String) {
     }
 }
 
-/// The children of `n`, its tokens included, without comments.
-fn solid<'t>(n: TsNode<'t>) -> Vec<TsNode<'t>> {
-    let mut c = n.walk();
-    n.children(&mut c).filter(|k| !k.is_extra()).collect()
-}
-
 /// Appends `<fn/N>` for function `f` to `out`, N its parameter count.
 fn placeholder(f: TsNode, out: &mut String) {
     let n = match (f.field(F::Parameters), f.field(F::Parameter)) {
-        (Some(ps), _) => solid(ps).iter().filter(|p| p.is_named()).count(),
+        (Some(ps), _) => ps.named_children().count(),
         (None, Some(_)) => 1,
         (None, None) => 0,
     };
@@ -2127,7 +2092,7 @@ fn placeholder(f: TsNode, out: &mut String) {
 fn list(src: &str, n: TsNode, (open, close): (char, char), full: bool, out: &mut String) {
     out.push(open);
     let mut first = true;
-    for k in solid(n).into_iter().filter(|k| k.is_named()) {
+    for k in n.named_children() {
         if !first {
             out.push(',');
         }
@@ -2142,7 +2107,7 @@ fn list(src: &str, n: TsNode, (open, close): (char, char), full: bool, out: &mut
 fn array(src: &str, n: TsNode, full: bool, out: &mut String) {
     let mut slots: Vec<String> = Vec::new();
     let mut current: Option<String> = None;
-    for k in solid(n) {
+    for k in n.children() {
         if k.kind() == "," {
             slots.push(current.take().unwrap_or_else(|| "<hole>".into()));
         } else if k.is_named() {
@@ -2161,13 +2126,13 @@ fn array(src: &str, n: TsNode, full: bool, out: &mut String) {
 /// by spaces, without types and the semicolons and commas no named child follows. A node without
 /// children is its text.
 fn generic(src: &str, n: TsNode, full: bool, out: &mut String) {
-    if n.child_count() == 0 {
+    if n.children().next().is_none() {
         out.push_str(&src[n.byte_range()]);
         return;
     }
-    let all: Vec<TsNode> = solid(n)
-        .into_iter()
-        .filter(|k| !TYPE_PARTS.contains(&k.kind()))
+    let all: Vec<TsNode> = n
+        .children()
+        .filter(|k| !(k.is_named() && k.kind() == "type"))
         .collect();
     out.push_str(n.kind());
     out.push('(');

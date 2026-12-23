@@ -16,6 +16,7 @@ pub mod guard;
 pub mod json;
 pub mod openapi;
 pub mod router;
+mod syntax;
 pub mod ts;
 
 use router::{Piece, Router};
@@ -72,6 +73,7 @@ pub struct SourceFile {
     /// A syntax tree depends on the file's contents and extension alone. Keep Go
     /// trees and the TypeScript trees reused by graph rules with unchanged files.
     tree: OnceLock<Tree>,
+    syntax: OnceLock<syntax::Tree>,
 }
 
 impl SourceFile {
@@ -87,6 +89,7 @@ impl SourceFile {
             invalid_utf8,
             read,
             tree: OnceLock::new(),
+            syntax: OnceLock::new(),
         }
     }
 }
@@ -692,7 +695,7 @@ pub const SCRIPT_EXTS: [&str; 14] = [
 ];
 
 /// Extensions of the files `callers:` evidence parses, declaration files aside: `.tsx` and
-/// `.jsx` with the TSX grammar, the others with the TypeScript grammar.
+/// `.jsx` with JSX.
 pub const PARSED_EXTS: [&str; 8] = [".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs"];
 
 /// Whether `callers:` evidence parses the file at `path` (see [`PARSED_EXTS`]).

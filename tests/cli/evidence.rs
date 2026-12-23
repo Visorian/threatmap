@@ -1843,8 +1843,8 @@ fn a_proven_caller_stays_shaped_when_another_function_gets_a_value_holder() {
 }
 
 #[test]
-fn a_syntax_error_away_from_the_function_keeps_a_barrel_and_its_importers_proven() {
-    let tmp = TempDir::new("evidence-barrel-error");
+fn a_types_reexport_keeps_a_barrel_and_its_importers_proven() {
+    let tmp = TempDir::new("evidence-barrel-types");
     let (repo, base, _, checks) = pinned(&tmp, &[CALLERS]);
     let rev = change(
         &repo,
@@ -2125,4 +2125,41 @@ fn a_component_holding_each_typescript_form_is_proven() {
         .replace("<Row>", "");
     let rev = change(&repo, &base, &[(tag, &plain)]);
     holds(&repo, &rev, &checks);
+}
+
+#[test]
+fn a_caller_with_a_syntax_error_is_pinned_and_a_comment_refers_to_nothing() {
+    const PANEL: &str = "services/plaza/components/Panel.tsx";
+    const LOADER: &str = "services/plaza/components/Loader.tsx";
+    let tmp = TempDir::new("evidence-broken");
+    let panel = |rest: &str| {
+        format!(
+            "{IMPORT}\nexport const go = () => send('vault', '/secret')\nexport const x = (; {rest}\n"
+        )
+    };
+    // It may load any module, so a mention of the function in its code would count.
+    let loader = |note: &str| {
+        format!(
+            "export const load = (x: string) => import(x)\n// {note}\nexport const note = <b>{{/* {note} */}}</b>\n"
+        )
+    };
+    let (repo, base, id, checks) = pinned_on(
+        &tmp,
+        &[CALLERS],
+        &[(PANEL, &panel("")), (LOADER, &loader("send it"))],
+    );
+    let (_, out) = evidence(&format!("{}@{base}", p(&repo)), &checks, &[]);
+    assert!(
+        out.contains(&format!("#   {PANEL} pinned by blob: unparsed file\n")),
+        "{out}"
+    );
+    assert!(!out.contains(LOADER), "{out}");
+    let rev = change(&repo, &base, &[(LOADER, &loader("send them"))]);
+    holds(&repo, &rev, &checks);
+    let rev = change(&repo, &base, &[(PANEL, &panel("send('vault', '/other')"))]);
+    let why = lapsed(&repo, &rev, &checks, &id);
+    assert!(
+        why.contains(&format!("evidence `{CALLERS}` changed")),
+        "{why}"
+    );
 }

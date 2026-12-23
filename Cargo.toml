@@ -12,6 +12,12 @@ include = ["src/**", "tests/**", "examples/box_office/**", "docs/**", "LICENSE",
 [dependencies]
 anyhow = "1.0.105"
 flate2 = { version = "1.1.11", default-features = false, features = ["rust_backend"] }
+oxc_allocator = "=0.164.0"
+oxc_ast = "=0.164.0"
+oxc_ast_visit = "=0.164.0"
+oxc_parser = "=0.164.0"
+oxc_span = "=0.164.0"
+oxc_syntax = "=0.164.0"
 pollster = { version = "1", optional = true }
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls"], optional = true }
 serde = { version = "1.0.230", features = ["derive"] }
@@ -26,7 +32,6 @@ rand = { version = "0.10", optional = true }
 rmcp = { version = "3.12.1", features = ["server", "transport-io"], optional = true }
 tokio = { version = "1", features = ["rt"], optional = true }
 tree-sitter = "=0.27.2"
-tree-sitter-typescript = "=0.23.2"
 tree-sitter-go = "=0.25.0"
 yaml-rust2 = { version = "0.13.2", default-features = false }
 
@@ -48,16 +53,13 @@ full = [
 # The symbol table is 8 MB of every download; panic messages keep their text.
 strip = "symbols"
 
-# Dependencies are optimized for size: most of the binary is code `graph` never runs. The
-# parsers and the tokenizer stay fast; a `cc`-built grammar takes its package's level, so the
+# Dependencies are optimized for size: most of the binary is code `graph` never runs. The Go
+# parser and the tokenizer stay fast; a `cc`-built grammar takes its package's level, so the
 # tree-sitter crates need their own entries.
 [profile.release.package."*"]
 opt-level = "z"
 
 [profile.release.package.tree-sitter]
-opt-level = 3
-
-[profile.release.package.tree-sitter-typescript]
 opt-level = 3
 
 [profile.release.package.tree-sitter-go]

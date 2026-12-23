@@ -1212,10 +1212,9 @@ fn a_from_guard_counts_a_call_only_when_the_module_binds_the_name_no_other_way()
     let tmp = TempDir::new("guards-bound");
     let repo = tmp.path("bound");
     bound(&repo);
-    let g = graph(&repo, &[]);
+    let g = syntax::graph(&repo);
     // A route the parser rejects would have no edge either.
-    let read = syntax::graph(&repo);
-    assert!(skipped(&read).is_empty(), "{:?}", skipped(&read));
+    assert!(skipped(&g).is_empty(), "{:?}", skipped(&g));
     let covered: Vec<String> = guard_details(&g)
         .into_iter()
         .map(|e| e.split(" | ").next().unwrap().to_string())
