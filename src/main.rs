@@ -93,7 +93,7 @@ fn dispatch(args: &[String]) -> anyhow::Result<ExitCode> {
             println!("{SLIM}");
             Ok(ExitCode::SUCCESS)
         }
-        Some("--version" | "-V") => {
+        Some("--version") => {
             println!("threatmap {}", env!("CARGO_PKG_VERSION"));
             Ok(ExitCode::SUCCESS)
         }

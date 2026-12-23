@@ -19,7 +19,7 @@ use anyhow::{Context, Result, bail};
 use serde::Deserialize;
 use serde_json::json;
 use std::collections::HashMap;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 
 /// The graph file format this build writes and reads.
@@ -437,15 +437,15 @@ fn header_of(path: &Path, line: &str) -> Result<Header> {
 
 /// Reads a graph file.
 pub fn read(path: &Path) -> Result<(Header, Graph)> {
-    let bytes = std::fs::read(path).with_context(|| format!("open {}", path.display()))?;
-    let mut lines = bytes.lines();
+    let f = std::fs::File::open(path).with_context(|| format!("open {}", path.display()))?;
+    let mut reader = BufReader::new(crate::util::Hashing::new(f));
+    let mut lines = reader.by_ref().lines();
     let first = lines
         .next()
         .transpose()
         .with_context(|| format!("read {}", path.display()))?
         .unwrap_or_default();
     let mut header = header_of(path, &first)?;
-    header.sha256 = crate::util::sha256(&bytes);
     let (mut nodes, mut edges, mut unresolved) = (Vec::new(), Vec::new(), Vec::new());
     let mut keys: HashMap<String, usize> = HashMap::new();
     for (i, l) in lines.enumerate() {
@@ -529,6 +529,8 @@ pub fn read(path: &Path) -> Result<(Header, Graph)> {
             }),
         }
     }
+    // The loop reached the end of the file, so every byte is hashed.
+    header.sha256 = reader.into_inner().sha256();
     let counts = (nodes.len(), edges.len(), unresolved.len());
     if counts != (header.nodes, header.edges, header.unresolved) {
         bail!(

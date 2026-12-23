@@ -77,6 +77,12 @@ fn report(repo: &Path, args: &[&str]) -> Value {
     serde_json::from_slice(&run(c).stdout).unwrap()
 }
 
+fn digest(bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    let hash = Sha256::digest(bytes);
+    hash.iter().map(|b| format!("{b:02x}")).collect()
+}
+
 fn gaps(r: &Value) -> Vec<&str> {
     let gaps = r["gaps"].as_array().unwrap();
     gaps.iter().map(|g| g["code"].as_str().unwrap()).collect()
@@ -465,7 +471,15 @@ fn a_report_names_what_it_could_not_cover() {
             "evidence_unavailable"
         ]
     );
-    assert!(r["inputs"]["repos"][0]["graph_sha256"].is_string());
+    // The digest covers the bytes as they are, whatever their line endings.
+    let sha256 = |r: &Value| r["inputs"]["repos"][0]["graph_sha256"].clone();
+    let text = std::fs::read_to_string(graph).unwrap();
+    assert_eq!(sha256(&r), digest(text.as_bytes()));
+    let odd = text.trim_end().replace('\n', "\r\n\r\n");
+    std::fs::write(graph, &odd).unwrap();
+    let again = report(&repo, &args);
+    assert_eq!(sha256(&again), digest(odd.as_bytes()));
+    assert_eq!(again["checks"], r["checks"]);
     assert_eq!(r["coverage"][0]["skipped"][1]["code"], "size_limit");
     args.extend(["--graph-out", "copy.graph"]);
     let mut c = plain(&["report"]);
