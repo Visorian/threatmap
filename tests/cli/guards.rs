@@ -5,6 +5,7 @@
 use super::checks::{CONVENTIONS, HANDLER, init, listed, report, service};
 use super::conventions::{edges, graph};
 use super::diff_checks::{diff, group};
+use super::syntax::{self, skipped};
 use super::*;
 
 /// A middleware guard, a call guard and an option guard, and a middleware guard whose files are
@@ -1027,7 +1028,9 @@ const IMPORT_TOKEN: &str = "import { requireToken } from '../../../packages/auth
 
 /// A route handler running `body`, after the module's top-level `head`.
 fn handled(head: &str, body: &str) -> String {
-    format!("{head}export default defineEventHandler((event) => {{\n  {body}\n  return {{}}\n}})\n")
+    format!(
+        "{head}export default defineEventHandler(async (event) => {{\n  {body}\n  return {{}}\n}})\n"
+    )
 }
 
 /// `plaza` routes that bind the guard function's name besides importing it, or that reach it
@@ -1210,6 +1213,9 @@ fn a_from_guard_counts_a_call_only_when_the_module_binds_the_name_no_other_way()
     let repo = tmp.path("bound");
     bound(&repo);
     let g = graph(&repo, &[]);
+    // A route the parser rejects would have no edge either.
+    let read = syntax::graph(&repo);
+    assert!(skipped(&read).is_empty(), "{:?}", skipped(&read));
     let covered: Vec<String> = guard_details(&g)
         .into_iter()
         .map(|e| e.split(" | ").next().unwrap().to_string())

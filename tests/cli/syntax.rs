@@ -35,7 +35,7 @@ fn shop(tmp: &TempDir, conventions: &str) -> PathBuf {
 }
 
 /// The graph of `repo` at HEAD, as JSON values, its header with the input coverage first.
-fn graph(repo: &Path) -> Vec<Value> {
+pub(crate) fn graph(repo: &Path) -> Vec<Value> {
     let out = repo.with_extension("jsonl");
     run(plain(&[
         "graph",
@@ -51,7 +51,7 @@ fn graph(repo: &Path) -> Vec<Value> {
 }
 
 /// The files the graph skipped.
-fn skipped(g: &[Value]) -> Vec<&str> {
+pub(crate) fn skipped(g: &[Value]) -> Vec<&str> {
     let files = g[0]["coverage"]["skipped"].as_object().unwrap();
     files.keys().map(String::as_str).collect()
 }
