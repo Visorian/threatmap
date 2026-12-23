@@ -12,13 +12,20 @@
     "tool": { "$ref": "common.v1.json#/$defs/tool" },
     "repo": { "type": "string" },
     "base": {
-      "description": "The target commit, whose checks and model apply.",
+      "description": "The target commit. Its checks and model apply unless the run supplies others.",
       "$ref": "common.v1.json#/$defs/revision"
     },
     "mergeBase": { "$ref": "common.v1.json#/$defs/revision" },
     "head": { "$ref": "common.v1.json#/$defs/revision" },
     "threatModel": { "type": "string" },
-    "modelChanged": { "type": "boolean" },
+    "externalModel": {
+      "description": "Present with --external-model.",
+      "$ref": "common.v1.json#/$defs/external_model"
+    },
+    "modelChanged": {
+      "description": "Null for an external model, whose changes are not compared.",
+      "type": ["boolean", "null"]
+    },
     "modelSections": { "$ref": "common.v1.json#/$defs/strings" },
     "state": { "enum": ["surface-changed", "boundary-touched", "none", "unknown"] },
     "evidence": { "$ref": "common.v1.json#/$defs/strings", "maxItems": 6 },

@@ -2,6 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://raw.githubusercontent.com/Visorian/threatmap/main/docs/schemas/model.v1.json",
   "title": "threatmap model --json",
+  "description": "What Threatmap writes. A model it reads must match #/$defs/input, which allows no other fields.",
   "type": "object",
   "required": ["schema", "tool", "date", "sections", "gaps"],
   "properties": {
@@ -11,6 +12,18 @@
       "description": "The UTC day the deadlines were compared with.",
       "$ref": "common.v1.json#/$defs/date"
     },
+    "structured": {
+      "description": "Whether the decisions have flow tables and numbered entries, as in a model directory. A single file has false. The two have different gap checks.",
+      "type": "boolean"
+    },
+    "source": {
+      "description": "Where the overview is maintained, as a path or URL.",
+      "type": "string"
+    },
+    "overview": {
+      "description": "The Markdown text around the decisions. A structured model needs ## Scope, ## Assets and ## Architecture in it.",
+      "type": "string"
+    },
     "sections": { "type": "array", "items": { "$ref": "#/$defs/section" } },
     "gaps": {
       "description": "What the records lack. Empty when the review found nothing.",
@@ -18,27 +31,25 @@
     }
   },
   "$defs": {
+    "flow": {
+      "type": "object",
+      "required": ["from", "to", "channel", "authority"],
+      "properties": {
+        "from": { "type": "string" },
+        "to": { "type": "string" },
+        "channel": { "type": "string" },
+        "authority": { "type": "string" }
+      }
+    },
     "section": {
       "type": "object",
       "required": ["id", "title", "line", "source", "code", "tests", "rules"],
       "properties": {
         "id": { "type": "string" },
         "title": { "type": "string" },
-        "line": { "type": "integer", "minimum": 1 },
-        "source": { "type": "string" },
-        "flows": {
-          "type": "array",
-          "items": {
-            "type": "object",
-            "required": ["from", "to", "channel", "authority"],
-            "properties": {
-              "from": { "type": "string" },
-              "to": { "type": "string" },
-              "channel": { "type": "string" },
-              "authority": { "type": "string" }
-            }
-          }
-        },
+        "line": { "description": "The line in source, or 1 if the model gives none.", "type": "integer", "minimum": 1 },
+        "source": { "description": "Where the decision is maintained, as a path or URL.", "type": "string" },
+        "flows": { "type": "array", "items": { "$ref": "#/$defs/flow" } },
         "code": {
           "description": "The mapped globs. In impact documents, the changed paths they match.",
           "$ref": "common.v1.json#/$defs/strings"
@@ -51,7 +62,71 @@
           "description": "In impact documents, the rules with changed findings that cite the section.",
           "$ref": "common.v1.json#/$defs/strings"
         },
-        "fields": { "type": "object", "additionalProperties": { "type": "string" } }
+        "prose": {
+          "description": "The Markdown text of the decision outside the other fields. Absent from impact documents.",
+          "type": "string"
+        },
+        "fields": {
+          "description": "The named fields and the numbered requirements, threats, controls and verification steps.",
+          "type": "object",
+          "additionalProperties": { "type": "string" }
+        },
+        "duplicates": {
+          "description": "The fields a single-file section gives more than once. Each is a gap.",
+          "$ref": "common.v1.json#/$defs/strings"
+        }
+      }
+    },
+    "input": {
+      "description": "A model Threatmap reads. It ignores tool, date, gaps and the rules of a section, and finds its own.",
+      "type": "object",
+      "required": ["schema", "structured", "sections"],
+      "additionalProperties": false,
+      "properties": {
+        "schema": { "$ref": "#/properties/schema" },
+        "tool": { "$ref": "common.v1.json#/$defs/tool", "unevaluatedProperties": false },
+        "date": { "$ref": "#/properties/date" },
+        "structured": { "$ref": "#/properties/structured" },
+        "source": { "$ref": "#/properties/source" },
+        "overview": { "$ref": "#/properties/overview" },
+        "gaps": { "$ref": "#/properties/gaps" },
+        "sections": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "object",
+            "required": ["id", "title", "code"],
+            "additionalProperties": false,
+            "properties": {
+              "id": {
+                "description": "Unique in the model. TM- and two to four digits in a structured model.",
+                "type": "string",
+                "pattern": "^\\S+$"
+              },
+              "title": { "type": "string", "pattern": "\\S" },
+              "line": { "$ref": "#/$defs/section/properties/line" },
+              "source": { "$ref": "#/$defs/section/properties/source" },
+              "flows": {
+                "description": "At least one in a structured model, none otherwise.",
+                "type": "array",
+                "items": { "$ref": "#/$defs/flow", "unevaluatedProperties": false }
+              },
+              "code": { "$ref": "#/$defs/section/properties/code", "minItems": 1 },
+              "tests": { "$ref": "#/$defs/section/properties/tests" },
+              "rules": { "$ref": "#/$defs/section/properties/rules" },
+              "prose": { "$ref": "#/$defs/section/properties/prose" },
+              "fields": {
+                "description": "Summary, Zones, Context, Observed behavior and the numbered entries need a structured model.",
+                "type": "object",
+                "additionalProperties": false,
+                "patternProperties": {
+                  "^(Status|Asset|Flow|Threat|Impact|Likelihood|Mitigation|Verification|Residual risk|Owner|Reviewed|Review by|Triggers|Standards|Approved by|Reason|Expires|Summary|Zones|Context|Observed behavior|TM-[0-9]{2,4}-[RTCV][1-9][0-9]*)$": { "type": "string" }
+                }
+              },
+              "duplicates": { "$ref": "#/$defs/section/properties/duplicates" }
+            }
+          }
+        }
       }
     }
   }

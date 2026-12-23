@@ -1,20 +1,22 @@
-//! One Markdown grammar for impact reports, diagrams and model review.
+//! One set of decisions for impact reports, diagrams and model review, read from Markdown or JSON.
 use crate::checkout::git_bytes;
 use crate::conventions::glob;
 use crate::util::{Args, Spec};
 use crate::{checks, date};
 use anyhow::{Context, Result, ensure};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::process::ExitCode;
 
 mod directory;
+mod document;
 mod views;
 pub(crate) use directory::{
     ASSETS_PROMPT, DEFAULT, SCOPE_PROMPT, at, render_directory, validate_path,
 };
 
-#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct Flow {
     pub(crate) from: String,
     pub(crate) to: String,
@@ -22,28 +24,131 @@ pub(crate) struct Flow {
     pub(crate) authority: String,
 }
 
-#[derive(Default, Serialize)]
+/// A decision, in memory and in a `threatmap.model/v1` document.
+#[derive(Clone, Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct Section {
     pub(crate) id: String,
     pub(crate) title: String,
+    #[serde(default = "document::first_line")]
     pub(crate) line: usize,
+    #[serde(default)]
     pub(crate) source: String,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) flows: Vec<Flow>,
     #[serde(skip)]
     structured: bool,
     pub(crate) code: Vec<String>,
+    #[serde(default)]
     pub(crate) tests: Vec<String>,
+    /// Only `impact` finds these.
+    #[serde(default)]
     pub(crate) rules: BTreeSet<String>,
+    /// The lines that hold none of the data here.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub(crate) prose: String,
+    /// The whole record, to compare two revisions of it.
     #[serde(skip)]
     pub(crate) text: String,
     /// A short excerpt for a diagram when the model expresses its claim as prose.
     #[serde(skip)]
     pub(crate) excerpt: String,
-    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    #[serde(
+        default,
+        deserialize_with = "document::unique",
+        skip_serializing_if = "BTreeMap::is_empty"
+    )]
     pub(crate) fields: BTreeMap<String, String>,
-    #[serde(skip)]
+    /// The fields a single-file section gives more than once.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     duplicates: BTreeSet<String>,
+}
+
+/// A model with the text around its decisions.
+#[derive(Clone)]
+pub(crate) struct Model {
+    /// A directory with one decision per file, whose gap checks differ from a single file's.
+    structured: bool,
+    /// Where `overview` is maintained.
+    source: String,
+    overview: String,
+    pub(crate) sections: Vec<Section>,
+}
+
+/// The files of a model read outside a revision.
+#[derive(Clone, Serialize)]
+pub(crate) struct Origin {
+    pub(crate) path: String,
+    format: &'static str,
+    sha256: String,
+}
+
+impl std::fmt::Display for Origin {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Self {
+            path,
+            format,
+            sha256,
+        } = self;
+        write!(f, "external model {path} ({format}, SHA-256 {sha256})")
+    }
+}
+
+/// A model read outside a revision, with the gaps found while reading it.
+pub(crate) struct Local {
+    pub(crate) origin: Origin,
+    pub(crate) model: Model,
+    gaps: Vec<String>,
+}
+
+/// The model a command that reads revisions works with.
+pub(crate) enum Selection<'a> {
+    /// A path in the revision. A local file never stands in for one that is missing.
+    Repository(&'a str),
+    External(Local),
+}
+
+impl<'a> Selection<'a> {
+    pub(crate) fn parse(a: &'a Args) -> Result<Self> {
+        let path = a.opt("threat-model");
+        if let Some(external) = a.opt("external-model") {
+            ensure!(
+                path.is_none(),
+                "use either --threat-model or --external-model"
+            );
+            return Ok(Self::External(directory::external(external)?));
+        }
+        let path = path.unwrap_or(DEFAULT);
+        validate_path(path)?;
+        Ok(Self::Repository(path))
+    }
+
+    pub(crate) fn path(&self) -> &str {
+        match self {
+            Self::Repository(path) => path,
+            Self::External(local) => &local.origin.path,
+        }
+    }
+
+    pub(crate) fn origin(&self) -> Option<&Origin> {
+        match self {
+            Self::Repository(_) => None,
+            Self::External(local) => Some(&local.origin),
+        }
+    }
+
+    /// The decisions, at `rev` of `repo` unless the model is external.
+    pub(crate) fn sections(&self, repo: &str, rev: &str) -> Result<Option<Vec<Section>>> {
+        match self {
+            Self::Repository(path) => at(repo, rev, path),
+            Self::External(local) => Ok(Some(local.model.sections.clone())),
+        }
+    }
+}
+
+/// Whether a mapping names paths relative to the repository root.
+fn mappable(path: &str) -> bool {
+    !path.contains(['`', '\n']) && !path.split('/').any(|s| matches!(s, "" | "." | ".."))
 }
 
 /// A mapping line has one or more backtick-delimited repository globs.
@@ -54,7 +159,7 @@ fn patterns(text: &str, line: usize) -> Result<Vec<String>> {
                 .trim()
                 .strip_prefix('`')
                 .and_then(|p| p.strip_suffix('`'))
-                .filter(|p| !p.contains('`') && !p.split('/').any(|s| matches!(s, "" | "." | "..")))
+                .filter(|p| mappable(p))
                 .with_context(|| format!("invalid path mapping on line {line}"))?;
             Ok(path.to_string())
         })
@@ -102,9 +207,45 @@ impl Fence {
     }
 }
 
-/// Only actual headings and mappings count. Fenced examples often include both.
-fn parse(text: &str, source: &str, structured: bool) -> Result<Vec<Section>> {
+/// Whether a decision keeps `key` as a field.
+fn recorded(key: &str, structured: bool) -> bool {
+    REQUIRED.contains(&key)
+        || ACCEPTED.contains(&key)
+        || key == "Status"
+        || (structured && (EXTRA.contains(&key) || key.starts_with("TM-")))
+}
+
+/// Adds a line of prose. Taking the fields out would leave runs of blank lines.
+fn push_prose(prose: &mut String, raw: &str) {
+    if !raw.trim().is_empty() {
+        prose.push_str(raw);
+    } else if prose.is_empty() || prose.ends_with("\n\n") {
+        return;
+    }
+    prose.push('\n');
+}
+
+/// The first line of prose outside code, shortened.
+fn excerpt(prose: &str) -> String {
+    let mut fence = Fence::default();
+    let line = prose
+        .lines()
+        .map(str::trim)
+        .find(|s| !fence.contains(s) && !s.is_empty())
+        .unwrap_or_default();
+    let mut chars = line.chars();
+    let mut excerpt: String = chars.by_ref().take(300).collect();
+    if chars.next().is_some() {
+        excerpt.push('…');
+    }
+    excerpt
+}
+
+/// The decisions, and the text outside them. Only actual headings and mappings count. Fenced
+/// examples often include both.
+fn parse(text: &str, source: &str, structured: bool) -> Result<(Vec<Section>, String)> {
     let mut sections = Vec::new();
+    let mut outside = String::new();
     let mut ids = BTreeSet::new();
     let mut current: Option<&mut Section> = None;
     let mut fence = Fence::default();
@@ -116,12 +257,19 @@ fn parse(text: &str, source: &str, structured: bool) -> Result<Vec<Section>> {
         let line = index + 1;
         let s = raw.trim();
         if fence.contains(s) {
-            if let Some(section) = current.as_deref_mut() {
-                section.text.push_str(raw);
-                section.text.push('\n');
-            }
+            let prose = match current.as_deref_mut() {
+                Some(section) => {
+                    section.text.push_str(raw);
+                    section.text.push('\n');
+                    &mut section.prose
+                }
+                None => &mut outside,
+            };
+            prose.push_str(raw);
+            prose.push('\n');
             continue;
         }
+        let mut data = true;
         if let Some(title) = s.strip_prefix(heading) {
             let (id, title) = title
                 .trim()
@@ -143,6 +291,7 @@ fn parse(text: &str, source: &str, structured: bool) -> Result<Vec<Section>> {
             if structured && s.starts_with("## ") {
                 architecture = s == "## Architecture";
                 table = false;
+                data = false;
             } else if architecture && s.starts_with('|') {
                 let row =
                     cells(s).with_context(|| format!("invalid flow table row on line {line}"))?;
@@ -186,10 +335,7 @@ fn parse(text: &str, source: &str, structured: bool) -> Result<Vec<Section>> {
                 );
                 section.tests = patterns(value, line)?;
             } else if let Some((key, value)) = s.split_once(':')
-                && (REQUIRED.contains(&key)
-                    || ACCEPTED.contains(&key)
-                    || key == "Status"
-                    || (structured && (EXTRA.contains(&key) || key.starts_with("TM-"))))
+                && recorded(key, structured)
             {
                 if structured && key.starts_with("TM-") {
                     ensure!(
@@ -205,30 +351,26 @@ fn parse(text: &str, source: &str, structured: bool) -> Result<Vec<Section>> {
                     ensure!(!structured, "duplicate {key} on line {line}");
                     section.duplicates.insert(key.to_owned());
                 }
-            } else if !structured && !s.is_empty() && section.excerpt.is_empty() {
-                let mut chars = s.chars();
-                section.excerpt = chars.by_ref().take(300).collect();
-                if chars.next().is_some() {
-                    section.excerpt.push('…');
-                }
+            } else {
+                data = false;
             }
         }
         if let Some(section) = current.as_deref_mut() {
             section.text.push_str(raw);
             section.text.push('\n');
+            if !data {
+                push_prose(&mut section.prose, raw);
+            }
+        } else {
+            push_prose(&mut outside, raw);
         }
     }
     ensure!(fence.0.is_none(), "unclosed code fence");
     ensure!(!sections.is_empty(), "no mapped sections");
-    for s in &sections {
-        ensure!(!s.code.is_empty(), "missing Code mapping for {}", s.id);
-        ensure!(
-            !structured || !s.flows.is_empty(),
-            "missing Architecture flow table for {}",
-            s.id
-        );
+    for s in &mut sections {
+        s.complete()?;
     }
-    Ok(sections)
+    Ok((sections, outside))
 }
 
 const EXTRA: &[&str] = &["Summary", "Zones", "Context", "Observed behavior"];
@@ -254,7 +396,7 @@ const SPEC: Spec = Spec {
         "usage: threatmap model [--threat-model <directory|file>] [--repo <checkout>] [--checks <file>] [--sync] [--json]
   Default to docs/threat-model under --repo or the current directory.
   --sync refreshes just the generated index and inline diagrams in a model directory.
-  Review a local Markdown model for incomplete records and overdue decisions (UTC).
+  Review a local Markdown or .json model for incomplete records and overdue decisions (UTC).
   --repo checks Code and Tests globs against tracked files at HEAD.
   --checks checks rule references in a local checks file against model IDs.
   Exits 1 for review gaps, 2 for unreadable files or invalid mapping syntax.",
@@ -271,6 +413,24 @@ pub(crate) fn supplied(value: &str) -> bool {
 }
 
 impl Section {
+    /// Requires what every decision needs, and derives its excerpt.
+    fn complete(&mut self) -> Result<()> {
+        ensure!(
+            !self.code.is_empty(),
+            "missing Code mapping for {}",
+            self.id
+        );
+        ensure!(
+            !self.structured || !self.flows.is_empty(),
+            "missing Architecture flow table for {}",
+            self.id
+        );
+        if !self.structured {
+            self.excerpt = excerpt(&self.prose);
+        }
+        Ok(())
+    }
+
     pub(crate) fn matches_ref(&self, id: &str) -> bool {
         self.id == id || (entry_kind(&self.id, id).is_some() && self.fields.contains_key(id))
     }
@@ -377,21 +537,21 @@ impl Section {
 /// A model's records and what they lack on a date.
 pub(crate) struct Review {
     date: String,
-    sections: Vec<Section>,
+    model: Model,
     pub(crate) gaps: Vec<String>,
 }
 
 impl Review {
-    /// Adds to the `gaps` found while reading `sections` those of each record, of its mappings
+    /// Adds to the `gaps` found while reading `model` those of each record, of its mappings
     /// among the paths of the revision `tracked` names, and of the references in `rules`.
     fn new<'a>(
-        sections: Vec<Section>,
+        model: Model,
         mut gaps: Vec<String>,
         tracked: Option<(&str, &BTreeSet<&str>)>,
         rules: impl IntoIterator<Item = &'a checks::Rule>,
     ) -> Self {
         let date = date::today();
-        for section in &sections {
+        for section in &model.sections {
             for gap in section.gaps(&date, tracked) {
                 gaps.push(format!(
                     "{}:{} {} {gap}",
@@ -402,7 +562,7 @@ impl Review {
         for rule in rules {
             for id in rule.reference.iter().flat_map(|r| r.split(',')) {
                 let id = id.trim();
-                match sections.iter().find(|s| s.matches_ref(id)) {
+                match model.sections.iter().find(|s| s.matches_ref(id)) {
                     None => gaps.push(format!("{} references unknown section {id:?}", rule.at)),
                     Some(s) if s.retired() => {
                         gaps.push(format!("{} references retired section {id}", rule.at));
@@ -411,11 +571,7 @@ impl Review {
                 }
             }
         }
-        Self {
-            date,
-            sections,
-            gaps,
-        }
+        Self { date, model, gaps }
     }
 
     /// The review of the model and the mapped paths at commit `sha`, which gaps call `rev`, or
@@ -427,18 +583,42 @@ impl Review {
         rules: impl IntoIterator<Item = &'a checks::Rule>,
     ) -> Result<Option<Self>> {
         let mut gaps = Vec::new();
-        let Some(sections) = directory::review_at(repo, sha, path, &mut gaps)? else {
+        let Some(model) = directory::review_at(repo, sha, path, &mut gaps)? else {
             return Ok(None);
         };
         let tree = tree(repo, sha)?;
         let paths = tree.split_terminator('\0').collect();
-        Ok(Some(Self::new(sections, gaps, Some((rev, &paths)), rules)))
+        Ok(Some(Self::new(model, gaps, Some((rev, &paths)), rules)))
+    }
+
+    /// The review of an external model, with the mapped paths at a commit of a checkout if given.
+    pub(crate) fn external<'a>(
+        local: &Local,
+        commit: Option<(&str, &str, &str)>,
+        rules: impl IntoIterator<Item = &'a checks::Rule>,
+    ) -> Result<Self> {
+        let tree = commit
+            .map(|(repo, sha, rev)| Ok::<_, anyhow::Error>((rev, tree(repo, sha)?)))
+            .transpose()?;
+        let paths = tree
+            .as_ref()
+            .map(|(rev, tree)| (*rev, tree.split_terminator('\0').collect()));
+        let tracked = paths.as_ref().map(|(rev, paths)| (*rev, paths));
+        let (model, gaps) = (local.model.clone(), local.gaps.clone());
+        Ok(Self::new(model, gaps, tracked, rules))
     }
 
     pub(crate) fn json(&self) -> serde_json::Value {
         crate::report::document(
             "model",
-            serde_json::json!({"date": self.date, "sections": self.sections, "gaps": self.gaps}),
+            serde_json::json!({
+                "date": self.date,
+                "structured": self.model.structured,
+                "source": self.model.source,
+                "overview": self.model.overview,
+                "sections": self.model.sections,
+                "gaps": self.gaps,
+            }),
         )
     }
 }
@@ -460,8 +640,7 @@ pub fn run(raw: &[String]) -> Result<ExitCode> {
         .opt("threat-model")
         .or(default.as_deref())
         .unwrap_or(DEFAULT);
-    let mut gaps = Vec::new();
-    let sections = directory::local(path, a.switch("sync"), &mut gaps)?;
+    let local = directory::local(path, a.switch("sync"))?;
     let tree = a.opt("repo").map(|repo| tree(repo, "HEAD")).transpose()?;
     let paths = tree
         .as_ref()
@@ -472,15 +651,12 @@ pub fn run(raw: &[String]) -> Result<ExitCode> {
         .transpose()?
         .unwrap_or_default();
     let tracked = paths.as_ref().map(|paths| ("HEAD", paths));
-    let review = Review::new(sections, gaps, tracked, &checks.rules);
+    let review = Review::new(local.model, local.gaps, tracked, &checks.rules);
     if a.switch("json") {
         println!("{}", review.json());
     } else {
-        let Review {
-            date,
-            sections,
-            gaps,
-        } = &review;
+        let Review { date, model, gaps } = &review;
+        let sections = &model.sections;
         println!(
             "{} section{}, {} review gap{} as of {date} UTC",
             sections.len(),

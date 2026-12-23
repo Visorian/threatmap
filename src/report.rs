@@ -4,7 +4,7 @@
 use crate::checks::Checks;
 use crate::flows::{Repo, World, parse_db};
 use crate::graph::skip;
-use crate::model::{self, Review};
+use crate::model::{Review, Selection};
 use crate::sources::{self, Load, Source, split_rev};
 use crate::util::{Args, Spec};
 use crate::{checkout, diff, evidence};
@@ -29,14 +29,16 @@ pub fn document(kind: &str, mut body: Value) -> Value {
 }
 
 const SPEC: Spec = Spec {
-    usage: "usage: threatmap report <repositories> [--threat-model <path>] [--checks <file>]
+    usage: "usage: threatmap report <repositories> [--threat-model <path>|--external-model <path>]
+                        [--checks <file>]
                         [--conventions [<name>=]<file>] [--graph-out <file>]
        threatmap report --repo [<name>=]<checkout> --base <target> [--head HEAD]
                         [--db|--graph [<name>=]<value> ...] [the options above]
   Prints one JSON document with the inputs and their digests, the coverage, the findings of
   `flows --check` and the review of the threat model. Repositories are --repo, --db and --graph
   values as in `flows`. The model comes from the first --repo, at the revision it names, by its
-  repository-relative path (default docs/threat-model). Working files are not read.
+  repository-relative path (default docs/threat-model). Working files are not read, unless
+  --external-model names a local Markdown or .json model.
   With --base it holds what `impact --strict --json` prints: the diff between the merge base and
   head, the checks at head, the impact and the gate verdict. The checks and the model come from
   the target.
@@ -51,6 +53,7 @@ const SPEC: Spec = Spec {
         "base",
         "head",
         "threat-model",
+        "external-model",
         "conventions",
         "checks",
         "graph-out",
@@ -84,11 +87,11 @@ impl Parts {
     /// graphs of the run with the side of the comparison each is on.
     fn inputs(
         &mut self,
-        path: &str,
+        model: &Selection,
         repos: &[(&str, &Repo)],
         checks: &Checks,
         subject: Option<&Subject>,
-    ) {
+    ) -> Result<()> {
         let mut inputs = Vec::new();
         let mut coverage = Vec::new();
         for (at, r) in repos {
@@ -123,15 +126,9 @@ impl Parts {
         } else if !checks.required() {
             self.gap("checks_missing", "the checks hold no required rule");
         }
-        let model = subject.and_then(|s| self.model(path, checks, s));
-        if subject.is_none() {
-            self.gap(
-                "model_unavailable",
-                "no --repo: a saved graph holds neither a model nor the paths it maps",
-            );
-        }
+        let review = self.model(model, checks, subject)?;
         self.doc
-            .insert("model".into(), model.map_or(Value::Null, |m| m.json()));
+            .insert("model".into(), review.map_or(Value::Null, |m| m.json()));
         self.doc.insert("coverage".into(), json!(coverage));
         let files: Vec<Value> = checks
             .origins
@@ -139,30 +136,60 @@ impl Parts {
             .zip(&checks.digests)
             .map(|(source, sha256)| json!({"source": source, "sha256": sha256}))
             .collect();
-        self.doc.insert(
-            "inputs".into(),
-            json!({
-                "repos": inputs,
-                "checks": files,
-                "threat_model": subject.map(|s| json!({
+        let committed = match model {
+            Selection::Repository(path) => subject.map(|s| {
+                json!({
                     "path": path,
                     "repo": s.name,
                     "revision": s.sha,
                     "object": object(s, path),
-                })),
+                })
             }),
-        );
+            Selection::External(_) => None,
+        };
+        let mut inputs = json!({"repos": inputs, "checks": files, "threat_model": committed});
+        if let Some(origin) = model.origin() {
+            inputs["external_model"] = json!(origin);
+        }
+        self.doc.insert("inputs".into(), inputs);
+        Ok(())
     }
 
     /// The review of the model, or a gap that says why there is none.
-    fn model(&mut self, path: &str, checks: &Checks, s: &Subject) -> Option<Review> {
+    fn model(
+        &mut self,
+        model: &Selection,
+        checks: &Checks,
+        subject: Option<&Subject>,
+    ) -> Result<Option<Review>> {
         // The rules of another repository cite that repository's model.
-        let rules = checks
-            .rules
-            .iter()
-            .filter(|r| r.owner.as_deref().is_none_or(|o| o == s.name));
+        let rules = checks.rules.iter().filter(|r| {
+            r.owner
+                .as_deref()
+                .is_none_or(|o| subject.is_some_and(|s| o == s.name))
+        });
+        let path = match model {
+            Selection::Repository(path) => path,
+            Selection::External(local) => {
+                if subject.is_none() {
+                    self.gap(
+                        "mappings_unchecked",
+                        "no --repo: a saved graph does not hold the paths the model maps",
+                    );
+                }
+                let commit = subject.map(|s| (s.checkout, s.sha, s.rev));
+                return Review::external(local, commit, rules).map(Some);
+            }
+        };
+        let Some(s) = subject else {
+            self.gap(
+                "model_unavailable",
+                "no --repo: a saved graph holds neither a model nor the paths it maps",
+            );
+            return Ok(None);
+        };
         match Review::at(s.checkout, (s.sha, s.rev), path, rules) {
-            Ok(Some(review)) => return Some(review),
+            Ok(Some(review)) => return Ok(Some(review)),
             Ok(None) => self.gap(
                 "model_missing",
                 format!("{} has no threat model at {path} in {}", s.name, s.rev),
@@ -172,7 +199,7 @@ impl Parts {
                 format!("cannot read the threat model at {path} in {}: {e:#}", s.rev),
             ),
         }
-        None
+        Ok(None)
     }
 
     /// The accept entries whose evidence no graph of the run can check.
@@ -194,8 +221,7 @@ pub fn run(raw: &[String]) -> Result<()> {
     let Some(a) = Args::parse(raw, &SPEC)? else {
         return Ok(());
     };
-    let path = a.opt("threat-model").unwrap_or(model::DEFAULT);
-    model::validate_path(path)?;
+    let model = Selection::parse(&a)?;
     let graph_out = |r: &Repo| match a.opt("graph-out") {
         Some(out) => sources::write(Path::new(out), &r.name, &r.revision, &r.conventions, &r.g),
         None => Ok(()),
@@ -211,14 +237,14 @@ pub fn run(raw: &[String]) -> Result<()> {
             rev: target,
         };
         let sides = c.sides();
-        parts.inputs(path, &sides, &c.checks, Some(&subject));
+        parts.inputs(&model, &sides, &c.checks, Some(&subject))?;
         parts.evidence(&c.head, &c.checks);
         parts.doc["inputs"]["revisions"] = json!({
             "target": c.target,
             "merge_base": sides[0].1.revision,
             "head": head.revision,
         });
-        let (impact, _) = c.impact(path, true)?;
+        let (impact, _) = c.impact(&model, true)?;
         parts.doc.insert("impact".into(), impact.json()?);
         parts.doc.insert("diff".into(), c.diff_json());
         parts.doc.insert("checks".into(), c.checks_json());
@@ -248,7 +274,7 @@ pub fn run(raw: &[String]) -> Result<()> {
             rev,
         });
         let repos: Vec<_> = w.repos.iter().map(|r| ("head", r)).collect();
-        parts.inputs(path, &repos, &checks, subject.as_ref());
+        parts.inputs(&model, &repos, &checks, subject.as_ref())?;
         parts.evidence(&w, &checks);
         parts
             .doc

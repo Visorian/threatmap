@@ -21,7 +21,7 @@ Open the HTML file and select a diagram. Click a connection to read its notes. W
 | `TM-05` | `before-TM-05` | One decision's flow table and review notes |
 | `after` | `before` | Services, gateways and connections extracted from code |
 
-Threatmap reads `docs/threat-model/` by default. Use `--threat-model` for a different repository-relative directory or an existing single Markdown file. The overview and individual decision views require the directory format. A project with only declared flows can export those views even when Threatmap finds no interfaces.
+Threatmap reads `docs/threat-model/` by default. Use `--threat-model` for a different repository-relative directory or an existing single Markdown file. Use `--external-model` for a [local model](model.md#models-outside-the-repository), which applies to both revisions. The overview and individual decision views require the directory format or a JSON export of it. With an external model they have no earlier view. A project with only declared flows can export those views even when Threatmap finds no interfaces.
 
 For an SVG, change the output name to `review.svg`. It shows the observed graph when available and otherwise the declared overview. Hover over a connection to read its notes. For editable diagram-canvas files, omit `--canvas` and use `--out diagrams`. This writes a `.txt` and a `.notes.md` per view and works offline without Node.
 

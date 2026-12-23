@@ -7,7 +7,7 @@ threatmap report --repo shop=. | save report.json
 threatmap report --repo shop=. --base origin/main --head HEAD | save report.json
 ```
 
-The report reads committed Git objects, so local edits stay out of it. The model comes from the first `--repo`, at the revision that option names. Use `--threat-model` for another repository-relative path. `--checks`, `--conventions`, `--db` and `--graph` work as they do in [`flows`](interface-graph.md#graph-sources-and-repository-naming) and [`diff`](interface-graph.md#interface-diffs). `--graph-out shop.graph` also saves the graph of the first `--repo`, at head with `--base`.
+The report reads committed Git objects, so local edits stay out of it. The model comes from the first `--repo`, at the revision that option names. Use `--threat-model` for another repository-relative path or `--external-model` for a [local model](model.md#models-outside-the-repository). `--checks`, `--conventions`, `--db` and `--graph` work as they do in [`flows`](interface-graph.md#graph-sources-and-repository-naming) and [`diff`](interface-graph.md#interface-diffs). `--graph-out shop.graph` also saves the graph of the first `--repo`, at head with `--base`.
 
 `report` exits `0` when it wrote the document and `2` on an error. Read the result from the document. An exit code of `0` says nothing about the findings.
 
@@ -15,10 +15,10 @@ The report reads committed Git objects, so local edits stay out of it. The model
 
 | Field | Contents |
 | --- | --- |
-| `inputs` | The revision of each repository, with the digests of its conventions, the checks files, the model and any graph files. Git object IDs are in `blob` and `object`. |
+| `inputs` | The revision of each repository, with the digests of its conventions, the checks files, the model and any graph files. Git object IDs are in `blob` and `object`. `external_model` holds the path, format and SHA-256 of an external model, and `threat_model` is then `null`. |
 | `coverage` | The [input counters](interface-graph.md#input-coverage) of each repository. Each skipped file has a `path`, a stable `code` and the `reason` as text. |
 | `checks` | The document `flows --check --json` prints. |
-| `model` | The document `model --json` prints for the model at that revision, or `null`. |
+| `model` | The document `model --json` prints for the model, or `null`. |
 | `gaps` | What the report could not cover, each with a `code` and a description. |
 
 With `--base`, the report compares the merge base with head and takes the checks and the model from the target. `inputs.revisions` names all three commits. `checks` then holds the findings at head under the target's checks. Two more fields appear:
@@ -40,6 +40,7 @@ A report over one revision has no verdict. Require `checks.findings` to be `0`, 
 | `model_missing` | The revision has no model at the path. |
 | `model_invalid` | The model cannot be read. |
 | `model_unavailable` | The run has no `--repo`. A saved graph holds neither the model nor the paths it maps. |
+| `mappings_unchecked` | The run has an external model and no `--repo`, so nothing shows whether the mapped paths exist. |
 | `evidence_unavailable` | An accept entry pins [evidence](evidence.md) that a saved graph does not hold, or in a repository the run does not load. |
 
 The codes for skipped files are `syntax_error`, `size_limit`, `symbolic_link`, `invalid_utf8`, `non_utf8_path`, `unparsed_middleware` and `other`.

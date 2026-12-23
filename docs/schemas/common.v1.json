@@ -23,6 +23,19 @@
         }
       }
     },
+    "external_model": {
+      "description": "The model --external-model read.",
+      "type": "object",
+      "required": ["path", "format", "sha256"],
+      "properties": {
+        "path": { "type": "string" },
+        "format": { "enum": ["markdown", "json"] },
+        "sha256": {
+          "description": "The digest of the file. For a directory, of the name and the text of each file in name order, each preceded by its length in bytes as a 64-bit big-endian number.",
+          "$ref": "#/$defs/sha256"
+        }
+      }
+    },
     "cite": {
       "type": "object",
       "required": ["repo", "path", "start_line", "end_line", "commit"],

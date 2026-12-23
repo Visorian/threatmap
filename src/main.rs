@@ -54,9 +54,9 @@ const USAGE: &str = "usage:
   threatmap diff --repo [<name>=]<checkout> --base <rev> [--head HEAD] [--checks <file>] [--db|--graph ...] [--json] [--fail-on-new]
   threatmap init --repo <checkout> [--out <directory>]
   threatmap model [--threat-model <path>] [--sync] [--repo <checkout>] [--checks <file>] [--json]
-  threatmap diagram --repo [<name>=]<checkout> [--base <rev>] [--head HEAD] [--threat-model <path>] --out <directory|file.svg|file.html> [--canvas <canvas.js>]
-  threatmap impact --repo [<name>=]<checkout> --base <target> [--head HEAD] [--threat-model <path>] [--json] [--fail-on-new] [--strict]
-  threatmap report <--db|--repo|--graph ...> [--base <target> [--head HEAD]] [--threat-model <path>] [--checks <file>] [--graph-out <file>]   (one JSON report)
+  threatmap diagram --repo [<name>=]<checkout> [--base <rev>] [--head HEAD] [--threat-model|--external-model <path>] --out <directory|file.svg|file.html> [--canvas <canvas.js>]
+  threatmap impact --repo [<name>=]<checkout> --base <target> [--head HEAD] [--threat-model|--external-model <path>] [--json] [--fail-on-new] [--strict]
+  threatmap report <--db|--repo|--graph ...> [--base <target> [--head HEAD]] [--threat-model|--external-model <path>] [--checks <file>] [--graph-out <file>]   (one JSON report)
   threatmap evidence --repo [<name>=]<checkout>[@<rev>] ... [--checks <file>] [--accept <id>]   (digests of accept entries' evidence)
   threatmap <corpus|queries|embed|eval> --flag value ...   (benchmark harness)
   threatmap --version
