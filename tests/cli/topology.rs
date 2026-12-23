@@ -1,5 +1,6 @@
 //! `--topology`: a declared topology compared with the calls and exposures of the graph.
 use super::checks::{CONVENTIONS, HANDLER, acl, calling, init, service, vault_shop};
+use super::export::{archive, isolated};
 use super::gateways::GATEWAYS;
 use super::report::{digest, schema_errors, valid};
 use super::*;
@@ -816,4 +817,38 @@ fn a_call_counts_for_the_route_it_requests_through_operations_reexports_and_join
     let t = compared(&repos, &topology(&tmp, &doc));
     assert_eq!(ids(&t, "matched"), set(&["seven"]), "{t}");
     assert_eq!(ids(&t, "declared_only"), set(&["eight"]));
+}
+
+#[test]
+fn an_archive_and_a_directory_compare_like_the_checkout_without_git() {
+    let tmp = TempDir::new("topology-export");
+    let repo = tmp.path("shop");
+    harbor(&repo);
+    let sha = commit_all(&repo, "harbor");
+    let tar = tmp.path("shop.tar");
+    archive(&repo, &tar, &[]);
+    let file = topology(&tmp, &declared());
+
+    // The comparison in `flows --check`, in a report, and the topology among its inputs.
+    let compared = |c: fn(&[&str]) -> Command, option: &str, path: &Path| {
+        let source = format!("shop={}@{sha}", path.display());
+        let json = |args: &[&str], code: i32, schema: &str| -> Value {
+            let mut command = c(args);
+            command.args([option, &source, "--topology", &file]);
+            let doc = serde_json::from_slice(&run_code(command, code).stdout).unwrap();
+            valid(schema, &doc);
+            doc
+        };
+        let flows = json(&["flows", "--check", "--json"], 1, "checks");
+        let report = json(&["report"], 0, "report");
+        assert_eq!(report["checks"]["topology"], flows["topology"], "{option}");
+        json!([flows["topology"], report["inputs"]["topology"]])
+    };
+    let expected = compared(plain, "--repo", &repo);
+    assert_eq!(
+        ids(&expected[0], "matched"),
+        set(&["open-store", "read-secret"])
+    );
+    assert_eq!(compared(isolated, "--archive", &tar), expected);
+    assert_eq!(compared(isolated, "--tree", &repo), expected);
 }
