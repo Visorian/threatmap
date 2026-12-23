@@ -1173,7 +1173,7 @@ impl<'c, 'm> Search<'c, 'm> {
         }
         let e = &self.cx.exports[t];
         let r = match e.names.get(n) {
-            Some(Export::Own(local)) if t == self.target.0 && *local == self.target.1 => {
+            Some(Export::Own { local, .. }) if t == self.target.0 && *local == self.target.1 => {
                 return Reach::Target;
             }
             Some(Export::From(Some(x), local)) => self.follow_in(*x, local, seen),
@@ -1213,7 +1213,7 @@ impl<'c, 'm> Search<'c, 'm> {
     fn exports_leak(&self, m: usize) -> Leak {
         let e = &self.cx.exports[m];
         let passes = e.names.values().any(|x| match x {
-            Export::Own(local) => m == self.target.0 && *local == self.target.1,
+            Export::Own { local, .. } => m == self.target.0 && *local == self.target.1,
             Export::From(Some(t), local) => self.follow(*t, local) != Reach::Nothing,
             Export::Whole(Some(t)) => self.leak[*t] != Leak::No,
             _ => false,

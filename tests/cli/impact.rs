@@ -432,6 +432,33 @@ fn strict_impact_blocks_a_dapr_url_rebound_in_another_module() {
 }
 
 #[test]
+fn strict_impact_follows_the_argument_that_completes_a_dapr_base() {
+    let tmp = TempDir::new("impact-dapr-wrapper");
+    let repo = tmp.path("shop");
+    strict_shop(&repo);
+    write(
+        &repo,
+        "services/plaza/lib/client.ts",
+        "const base = 'http://localhost:3500/v1.0/invoke'
+export function invoke(path: string) { return $fetch(`${base}${path}`) }
+",
+    );
+    let base = commit_all(&repo, "define the wrapper");
+    write(
+        &repo,
+        "services/plaza/routes/home.get.ts",
+        "import { invoke } from '../lib/client'
+export default defineEventHandler(() => invoke('/vault/method/secret'))
+",
+    );
+    let head = commit_all(&repo, "use the wrapper");
+    let blocked = strict(&repo, &base, &head, 1);
+    assert_eq!(blocked["gate"]["verdict"], "fail", "{blocked}");
+    assert_eq!(blocked["checks"]["unresolved"]["count"], 0, "{blocked}");
+    assert_eq!(blocked["newFindings"], 1, "{blocked}");
+}
+
+#[test]
 fn strict_impact_detects_a_change_in_dapr_client_options() {
     let tmp = TempDir::new("impact-dapr");
     let repo = tmp.path("shop");

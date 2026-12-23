@@ -59,7 +59,7 @@ Each node, edge, and unresolved site records the rule that produced it.
 | --- | --- |
 | `route.nitro`, `route.reexport` | Route files and re-exported handlers. Calls reach the requested route first, then its handler |
 | `invoke.client` | Calls to client functions configured in `[[clients]]` |
-| `invoke.dapr-header`, `invoke.dapr-url` | Dapr invocations by header or URL, including imported header objects and base URLs ending in `/v1.0/invoke`. For client options and batches, Threatmap checks `url`, `baseURL` and direct array entries |
+| `invoke.dapr-header`, `invoke.dapr-url` | Dapr invocations by header or URL. Threatmap follows named and namespace imports, checks `url`, `baseURL` and direct batch entries, and joins a relative request path to the `baseURL` in its options |
 | `invoke.wrapper` | Invocations whose service, method, or path comes from callers, followed up to three calls out |
 | `http.client` | Requests built as `${base}/prefix${path}` by a helper, linked to the matching route or recorded as an endpoint |
 | `operation.define`, `operation.route` | Operations declared by `[[operations]]` functions and the routes serving them |
@@ -73,7 +73,7 @@ Each node, edge, and unresolved site records the rule that produced it.
 | `egress.call` | Unresolved sites for network calls outside declared clients (see [Egress](extraction.md#egress)) |
 | `module.import` | Route-to-module `imports` edges, shared-module `runs-in` edges, and unresolved local imports (see [Imports](extraction.md#imports)) |
 
-Dapr detection looks for the literal text `dapr-app-id` or `/v1.0/invoke` in the calling module or one of its direct or indirect imports. Threatmap reports an unresolved site if it recognizes a call but cannot determine its destination. Calls that build the entire header name or URL at runtime can escape detection. Configure [egress](extraction.md#egress) to flag calls to known network functions outside declared clients.
+Dapr detection looks for the literal text `dapr-app-id` or `/v1.0/invoke` in the calling module or one of its direct or indirect imports. Threatmap reports an unresolved site if it recognizes a call but cannot determine its destination. Dynamic imports, headers passed as arrays of pairs and URLs built entirely at runtime can escape detection. Configure [egress](extraction.md#egress) to flag calls to known network functions outside declared clients.
 
 ## Consistency checks
 

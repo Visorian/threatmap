@@ -563,12 +563,18 @@ fn dapr_invocation_urls_can_be_local_or_imported_constants() {
     write(
         &repo,
         "services/gateway/lib/urls.ts",
-        "export const orderUrl = '/v1.0/invoke/orders/method/order/42'\n",
+        "export const label = 'status'\nexport const orderUrl = '/v1.0/invoke/orders/method/order/42'\n",
     );
     write(
         &repo,
         imported,
-        "import { orderUrl } from '../lib/urls'\nexport default defineEventHandler(() => fetch(orderUrl))\n",
+        "import { label, orderUrl } from '../lib/urls'\nexport default defineEventHandler(() => fetch(orderUrl))\n",
+    );
+    let namespace = "services/gateway/routes/namespace.get.ts";
+    write(
+        &repo,
+        namespace,
+        "import * as urls from '../lib/urls'\nexport default defineEventHandler(() => fetch(urls.orderUrl))\n",
     );
     let split = "services/gateway/routes/split.get.ts";
     write(
@@ -581,7 +587,7 @@ export default defineEventHandler(() => fetch(`${base}/orders/method/order/42`))
     );
     commit_all(&repo, "request local and imported Dapr URLs");
     let g = Lines::of(&repo);
-    for (file, line) in [(local, 4), (imported, 2), (split, 3)] {
+    for (file, line) in [(local, 4), (imported, 2), (split, 3), (namespace, 2)] {
         let calls = g.edges("invoke.dapr-url", file);
         assert_eq!(calls.len(), 1, "{file}: {calls:?}");
         assert_eq!(calls[0]["dst"], route(ORDER_GET));
@@ -598,7 +604,7 @@ fn dapr_headers_can_come_from_an_import_cycle() {
     write(
         &repo,
         "services/gateway/lib/headers.ts",
-        "import './options'\nexport const ordersHeaders = { 'dapr-app-id': 'orders' }\n",
+        "import './options'\nexport const title = 'status'\nexport const ordersHeaders = { 'dapr-app-id': 'orders' }\n",
     );
     write(
         &repo,
@@ -610,7 +616,8 @@ fn dapr_headers_can_come_from_an_import_cycle() {
     write(
         &repo,
         direct,
-        "import { ordersHeaders } from '../lib/headers'
+        "import { title } from '../lib/headers'
+import { ordersHeaders } from '../lib/headers'
 export default defineEventHandler(() => $fetch('/order/42', { headers: ordersHeaders }))
 ",
     );
@@ -1291,6 +1298,37 @@ fn the_edges_packer_offers_the_route_a_call_site_reaches_right_after_it() {
 }
 
 #[test]
+fn dapr_base_urls_in_request_options_are_joined_to_the_path() {
+    let tmp = TempDir::new("graph-dapr-base");
+    let repo = tmp.path("shop");
+    platform(&repo);
+    let file = "services/gateway/lib/requests.ts";
+    write(
+        &repo,
+        file,
+        "const baseURL = 'http://localhost:3500/v1.0/invoke'
+$fetch('/orders/method/order/42', { baseURL })
+ofetch('/method/order/43', { baseURL: `${baseURL}/orders` })
+$fetch('order/44', { baseURL: `${baseURL}/orders/method/` })
+$fetch('/metrics', { baseURL: '/v1.0/invoker' })
+axios.create({ baseURL })
+",
+    );
+    commit_all(&repo, "requests with a Dapr base");
+    let g = Lines::of(&repo);
+    let calls = g.edges("invoke.dapr-url", file);
+    assert_eq!(calls.len(), 3, "{calls:?}");
+    assert!(calls.iter().all(|e| e["dst"] == route(ORDER_GET)));
+    let unresolved: Vec<_> = g
+        .unresolved
+        .iter()
+        .filter(|u| u["file"] == file)
+        .map(|u| u["lines"][0].as_u64().unwrap())
+        .collect();
+    assert_eq!(unresolved, [6]);
+}
+
+#[test]
 fn dapr_invocation_options_and_arrays_are_not_silently_discarded() {
     let tmp = TempDir::new("graph-dapr-options");
     let repo = tmp.path("shop");
@@ -1309,6 +1347,7 @@ defineEventHandler({ handler: async () => fetch('/v1.0/invoke/orders/method/orde
 logger.info({ msg: 'forwarding to /v1.0/invoke/orders/method/order/45' })
 const urls = [baseURL]
 requestBatch(urls)
+axios.create({ baseURL: 'http://localhost:3500/v1.0/invoke' })
 ",
     );
     commit_all(&repo, "object and array Dapr options");
@@ -1319,7 +1358,7 @@ requestBatch(urls)
         .filter(|u| u["file"] == file && u["rule"] == "invoke.dapr-url")
         .map(|u| u["lines"][0].as_u64().unwrap())
         .collect();
-    assert_eq!(unresolved, [2, 3, 4, 10]);
+    assert_eq!(unresolved, [2, 3, 4, 10, 11]);
     let calls: Vec<_> = g
         .edges("invoke.dapr-url", file)
         .iter()
