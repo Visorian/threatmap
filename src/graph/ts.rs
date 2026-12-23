@@ -41,6 +41,8 @@ mod callers;
 
 /// The Dapr sidecar's service invocation path: `/v1.0/invoke/<app id>/method/<path>`.
 const DAPR_INVOKE: &str = "/v1.0/invoke/";
+/// A base URL may leave the slash before the app id to the caller.
+const DAPR_BASE: &str = "/v1.0/invoke";
 /// Calls that turn any value into one path segment.
 const SEGMENT_FNS: [&str; 2] = ["encodeURIComponent", "escape"];
 /// Evaluation depth and inlined-call limits.
@@ -264,6 +266,8 @@ struct Thunk<'m> {
 enum Val<'m> {
     Str(Vec<Part>),
     Obj(Rc<Obj<'m>>),
+    /// An ES module namespace. Resolve only the requested export.
+    Namespace(usize),
     /// Only operation scopes read the elements of an array.
     Array(Thunk<'m>),
     Func(At<'m>, Rc<Env<'m>>),
@@ -371,6 +375,7 @@ enum Decl<'m> {
     /// `const { key: name } = value`.
     Member(TsNode<'m>, String),
     Import(String, String),
+    Namespace(String),
     Uninit,
 }
 
@@ -388,6 +393,8 @@ enum Via {
     Header(usize),
     /// A request to a Dapr invocation URL, its first argument.
     Url,
+    /// The request combines its first argument with this argument's baseURL.
+    BaseUrl(usize),
 }
 
 /// Where an import leads.
@@ -410,6 +417,8 @@ pub enum Target {
 #[derive(Clone, Copy, Debug)]
 pub struct Import {
     pub to: Target,
+    /// At least one imported value could carry a Dapr URL or header.
+    dapr: bool,
     pub start: usize,
     pub end: usize,
 }
@@ -422,6 +431,7 @@ pub struct Ctx<'m> {
     by_path: HashMap<&'m str, usize>,
     packages: &'m Packages,
     conv: &'m Conventions,
+    threads: usize,
     syntax_errors: Vec<usize>,
     /// Identifiers some assignment in each module targets.
     assigned: Vec<HashSet<&'m str>>,
@@ -433,6 +443,8 @@ pub struct Ctx<'m> {
     /// The exported top-level declarations of each auto-import module the rules read, by module
     /// and name (see `auto_decl`).
     auto_decls: RefCell<HashMap<usize, HashMap<String, Decl<'m>>>>,
+    /// Whether a module has any call, including calls without an identifier.
+    has_calls: Vec<bool>,
     /// Calls by callee identifier.
     calls_by_name: HashMap<String, Vec<CallRef>>,
     /// Route node by route file path.
@@ -453,6 +465,8 @@ pub struct Ctx<'m> {
     pending: Vec<Vec<Pending>>,
     /// What each module imports, in module order (see `read_imports`).
     imports: Vec<Vec<Import>>,
+    /// Each module's importers and their import indices, in source order.
+    importers: OnceCell<Vec<Vec<(usize, usize)>>>,
     /// What each module exports by name, in module order (see `index`).
     exports: Vec<Exports>,
     /// Import bindings and loads by module, only for `callers:` evidence.
@@ -503,6 +517,7 @@ pub fn evidence_modules(files: &[SourceFile]) -> Vec<Module<'_>> {
 /// What one module adds to the index: the identifiers its assignments target, its calls by
 /// callee key, and the names its exported declarations declare as auto-imports, by package dir.
 struct Indexed<'m> {
+    has_calls: bool,
     assigned: HashSet<&'m str>,
     calls: Vec<(String, CallRef)>,
     auto: Vec<(String, String)>,
@@ -520,6 +535,7 @@ fn index_module<'m>(
     let mut found = Vec::new();
     all_of(root, if calls { INDEXED } else { ASSIGNMENTS }, &mut found);
     let mut out = Indexed {
+        has_calls: false,
         assigned: HashSet::new(),
         calls: Vec::new(),
         auto: Vec::new(),
@@ -534,6 +550,7 @@ fn index_module<'m>(
             }
             continue;
         }
+        out.has_calls = true;
         let Some(f) = callee(c) else { continue };
         let key = match f.kind() {
             "identifier" => src[f.byte_range()].to_string(),
@@ -597,7 +614,7 @@ fn read_again(packages: &Packages, conv: &Conventions, module: &Module) -> bool 
 /// invocation path.
 fn may_invoke(conv: &Conventions, src: &str) -> bool {
     let dapr = conv.enabled(Preset::Dapr);
-    (dapr && (src.contains("dapr-app-id") || src.contains(DAPR_INVOKE)))
+    (dapr && (src.contains("dapr-app-id") || src.contains(DAPR_BASE)))
         || conv.clients.iter().any(|c| src.contains(&c.function))
 }
 
@@ -637,11 +654,13 @@ impl<'m> Ctx<'m> {
                 .collect(),
             packages,
             conv,
+            threads,
             syntax_errors: Vec::new(),
             assigned: Vec::new(),
             decls: RefCell::new(HashMap::new()),
             auto: HashMap::new(),
             auto_decls: RefCell::new(HashMap::new()),
+            has_calls: Vec::new(),
             calls_by_name: HashMap::new(),
             route_of: HashMap::new(),
             routes: BTreeMap::new(),
@@ -651,13 +670,14 @@ impl<'m> Ctx<'m> {
             builds_url: Vec::new(),
             pending: Vec::new(),
             imports: Vec::new(),
+            importers: OnceCell::new(),
             exports: Vec::new(),
             heads: Vec::new(),
             by_declaration: OnceCell::new(),
             route_modules: OnceCell::new(),
             auto_declared: OnceCell::new(),
         };
-        cx.index(threads, evidence);
+        cx.index(evidence);
         cx
     }
 
@@ -680,8 +700,8 @@ impl<'m> Ctx<'m> {
     /// parsed once before, since every module's references to auto-imports depend on the names
     /// they declare. A module's tree is dropped once read, unless a graph rule reads
     /// it again for certain (see `read_again`).
-    fn index(&mut self, threads: usize, evidence: Option<(&[String], &TsConfigs)>) {
-        let (mods, packages, conv) = (self.mods, self.packages, self.conv);
+    fn index(&mut self, evidence: Option<(&[String], &TsConfigs)>) {
+        let (mods, packages, conv, threads) = (self.mods, self.packages, self.conv, self.threads);
         let utils: Vec<usize> = (0..mods.len())
             .filter(|&m| auto_package(packages, &mods[m].path).is_some())
             .collect();
@@ -761,6 +781,7 @@ impl<'m> Ctx<'m> {
                 continue;
             }
             self.assigned.push(r.ix.assigned);
+            self.has_calls.push(r.ix.has_calls);
             for (key, call) in r.ix.calls {
                 self.calls_by_name.entry(key).or_default().push(call);
             }
@@ -1166,6 +1187,7 @@ impl<'m> Ctx<'m> {
 
     fn member(&self, o: Val<'m>, prop: &str, d: usize) -> Val<'m> {
         match o {
+            Val::Namespace(m) => self.export(m, prop, d, 0),
             Val::Obj(obj) => match obj.props.iter().rev().find(|(k, _)| k == prop) {
                 Some((_, t)) => self.force(t, d),
                 None if obj.open => Val::Seg,
@@ -1291,6 +1313,9 @@ impl<'m> Ctx<'m> {
                 let o = self.eval(At { m, n: v }, env, d);
                 self.member(o, &key, d)
             }
+            Decl::Namespace(spec) => self
+                .resolve_module(m, &spec)
+                .map_or(Val::Unknown, Val::Namespace),
             Decl::Import(spec, imported) => match self.resolve_module(m, &spec) {
                 Some(target) => self.export(target, &imported, d, 0),
                 None => Val::Unknown,
@@ -1416,7 +1441,7 @@ impl<'m> Ctx<'m> {
     /// evaluator resolves them, and the auto-imports of its package it references. An import that names a file of
     /// the repository that is not tracked is recorded as an unresolved `module.import` site; one
     /// of a package outside the repository is not.
-    pub fn read_imports(&mut self, g: &mut Graph, paths: &[String], threads: usize) {
+    pub fn read_imports(&mut self, g: &mut Graph, paths: &[String]) {
         for &m in &self.syntax_errors {
             g.coverage
                 .skipped
@@ -1435,7 +1460,7 @@ impl<'m> Ctx<'m> {
         let pending = std::mem::take(&mut self.pending);
         let read = super::par_map(
             &pending,
-            threads,
+            self.threads,
             Vec::len,
             || (),
             |_, m, pending| scope.module_imports(m, pending),
@@ -1457,6 +1482,24 @@ impl<'m> Ctx<'m> {
             imports.push(list);
         }
         self.imports = imports;
+    }
+
+    fn importers(&self) -> &[Vec<(usize, usize)>] {
+        self.importers.get_or_init(|| {
+            let mut importers: Vec<Vec<(usize, usize)>> = vec![Vec::new(); self.mods.len()];
+            // Keep each statement: two imports of the same module can bring
+            // in different names. Link traversal uses the first one it sees.
+            for (m, list) in self.imports.iter().enumerate() {
+                for (k, i) in list.iter().enumerate() {
+                    if let Target::Module(t) = i.to
+                        && t != m
+                    {
+                        importers[t].push((m, k));
+                    }
+                }
+            }
+            importers
+        })
     }
 
     /// Rule `module.import`: an `imports` link from each route file to each module it imports,
@@ -1498,19 +1541,7 @@ impl<'m> Ctx<'m> {
                 linked[m] = true;
             }
         }
-        // The modules importing each module, with the first import naming it, in module order.
-        let mut importers: Vec<Vec<(usize, usize)>> = vec![Vec::new(); n];
-        for (m, list) in self.imports.iter().enumerate() {
-            let mut seen = HashSet::new();
-            for (k, i) in list.iter().enumerate() {
-                if let Target::Module(t) = i.to
-                    && t != m
-                    && seen.insert(t)
-                {
-                    importers[t].push((m, k));
-                }
-            }
-        }
+        let importers = self.importers();
         // Breadth first back from each lead `c`: each importer with the module one step nearer
         // `c` and the import naming it. Reset after each lead.
         let mut next: Vec<Option<(usize, usize)>> = vec![None; n];
@@ -2297,39 +2328,87 @@ impl<'m> Ctx<'m> {
         self.sites.get_or_init(|| self.find_sites())
     }
 
+    /// A module can pass an imported value on under a new name. Walk back
+    /// from every marker together, visiting each importer at most once.
+    /// Argument evaluation still checks the exact URL or header at the call.
+    fn dapr_candidates(&self, marker: &str) -> Vec<bool> {
+        let mut found = vec![false; self.mods.len()];
+        if !self.conv.enabled(Preset::Dapr) {
+            return found;
+        }
+        let mut pending = Vec::new();
+        for (m, module) in self.mods.iter().enumerate() {
+            if module.src.contains(marker) {
+                found[m] = true;
+                pending.push(m);
+            }
+        }
+        let importers = self.importers();
+        while let Some(m) = pending.pop() {
+            for &(caller, i) in &importers[m] {
+                if !found[caller] && self.imports[caller][i].dapr {
+                    found[caller] = true;
+                    pending.push(caller);
+                }
+            }
+        }
+        found
+    }
+
     fn find_sites(&self) -> Vec<Site<'m>> {
         let mut out = Vec::new();
-        let dapr = self.conv.enabled(Preset::Dapr);
         let root = Rc::new(Env::default());
-        // A named import can supply the URL. Read the marker once per file,
-        // retaining the fast path for modules without any Dapr candidates.
-        let urls: Vec<_> = self
+        let urls = self.dapr_candidates(DAPR_BASE);
+        let headers = self.dapr_candidates("dapr-app-id");
+        // Imports become known after indexing. Parse any additional callers
+        // in parallel. Each worker reuses its parser across modules.
+        let missing: Vec<_> = self
             .mods
             .iter()
-            .map(|m| dapr && m.src.contains(DAPR_INVOKE))
+            .enumerate()
+            .filter(|(m, module)| {
+                self.has_calls[*m] && (urls[*m] || headers[*m]) && module.tree.get().is_none()
+            })
+            .map(|(_, module)| module)
             .collect();
+        if missing.len() > 1 {
+            super::par_map(
+                &missing,
+                self.threads,
+                |m| m.src.len(),
+                Parsers::default,
+                |parsers, _, module| {
+                    module.tree.get_or_init(|| parsers.parse(module));
+                },
+            );
+        }
         for (m, module) in self.mods.iter().enumerate() {
-            let header = dapr && module.src.contains("dapr-app-id");
-            let url = urls[m]
-                || (dapr
-                    && self.imports[m]
-                        .iter()
-                        .any(|i| matches!(i.to, Target::Module(other) if urls[other])));
-            if !url
-                && !header
-                && !self
-                    .conv
-                    .clients
-                    .iter()
-                    .any(|c| module.src.contains(&c.function))
-            {
+            if !self.has_calls[m] {
+                continue;
+            }
+            let url = urls[m];
+            let header = headers[m];
+            let client = self
+                .conv
+                .clients
+                .iter()
+                .any(|c| module.src.contains(&c.function));
+            if !url && !header && !client {
                 continue;
             }
             let mut calls = Vec::new();
             all_of(module.tree().root_node(), &["call_expression"], &mut calls);
             for c in calls {
                 let at = At { m, n: c };
-                if self.inside_primitive(at) {
+                // A header-only candidate needs a separate options argument.
+                if !client
+                    && !url
+                    && c.field(F::Arguments)
+                        .is_none_or(|a| a.named_child_count() < 2)
+                {
+                    continue;
+                }
+                if client && self.inside_primitive(at) {
                     continue;
                 }
                 let Some(f) = callee(c) else { continue };
@@ -2347,6 +2426,9 @@ impl<'m> Ctx<'m> {
                     });
                     continue;
                 }
+                if !url && !header {
+                    continue;
+                }
                 let args = c.field(F::Arguments).map(kids).unwrap_or_default();
                 if url
                     && args
@@ -2359,27 +2441,32 @@ impl<'m> Ctx<'m> {
                     });
                     continue;
                 }
-                if !header {
-                    continue;
-                }
-                for (i, a) in args.iter().enumerate().skip(1) {
-                    if !self.txt(At { m, n: *a }).contains("headers") && a.kind() == "object" {
+                for (i, &n) in args.iter().enumerate().skip(1) {
+                    let arg = At { m, n };
+                    // A spread or a computed key can supply either option.
+                    if n.kind() == "object" {
+                        let t = self.txt(arg);
+                        if !t.contains("...")
+                            && !t.contains('[')
+                            && !(header && t.contains("headers"))
+                            && !(url && t.contains("baseURL"))
+                        {
+                            continue;
+                        }
+                    }
+                    let v = self.eval(arg, &root, 0);
+                    let via = if url && has_dapr_url(&self.member(v.clone(), "baseURL", 0)) {
+                        Via::BaseUrl(i)
+                    } else if header
+                        && (names_key(&self.member(v, "headers", 0), "dapr-app-id")
+                            || self.literal_header(arg))
+                    {
+                        Via::Header(i)
+                    } else {
                         continue;
-                    }
-                    // Only options that are objects carry headers; a parameter passed through
-                    // would read as a header of any name.
-                    // The header must be named: an object spread from a value that cannot be read
-                    // holds any key but names none.
-                    let v = self.eval(At { m, n: *a }, &root, 0);
-                    let found = matches!(&v, Val::Obj(_))
-                        && names_key(&self.member(v, "headers", 0), "dapr-app-id");
-                    if found || self.literal_header(At { m, n: *a }) {
-                        out.push(Site {
-                            call: at,
-                            via: Via::Header(i),
-                        });
-                        break;
-                    }
+                    };
+                    out.push(Site { call: at, via });
+                    break;
                 }
             }
         }
@@ -2389,34 +2476,25 @@ impl<'m> Ctx<'m> {
     /// Resolve a request's first argument before testing the Dapr path. A
     /// callback containing a request is not itself a request URL.
     fn invocation_url(&self, at: At<'m>, root: &Rc<Env<'m>>) -> bool {
-        fn has_marker(v: &Val) -> bool {
-            match v {
-                Val::Str(parts) => parts
-                    .iter()
-                    .any(|p| matches!(p, Part::Lit(l) if l.contains(DAPR_INVOKE))),
-                Val::Alt(values, _) => values.iter().any(has_marker),
-                _ => false,
-            }
-        }
-        if at.n.kind() == "string" {
-            return self.txt(at).contains(DAPR_INVOKE);
+        if at.n.kind() == "string" && !self.txt(at).contains(DAPR_BASE) {
+            return false;
         }
         // Inspect only URL fields and direct batch elements. Nested requests
         // in callbacks or Promise.all have their own call sites.
         match self.eval(at, root, 0) {
             Val::Func(..) => false,
             Val::Obj(o) => o.props.iter().any(|(key, t)| {
-                matches!(key.as_str(), "url" | "baseURL") && has_marker(&self.force(t, 0))
+                matches!(key.as_str(), "url" | "baseURL") && has_dapr_url(&self.force(t, 0))
             }),
             Val::Array(array) => {
                 let mut cursor = array.at.n.walk();
                 array.at.n.named_children(&mut cursor).any(|n| {
                     !is_function(n.kind())
                         && !matches!(n.kind(), "call_expression" | "comment")
-                        && has_marker(&self.eval(At { m: array.at.m, n }, &array.env, 0))
+                        && has_dapr_url(&self.eval(At { m: array.at.m, n }, &array.env, 0))
                 })
             }
-            value => has_marker(&value) || self.txt(at).contains(DAPR_INVOKE),
+            value => has_dapr_url(&value) || self.txt(at).contains(DAPR_INVOKE),
         }
     }
 
@@ -2462,10 +2540,17 @@ impl<'m> Ctx<'m> {
                 let url = arg(0).map_or(Val::Undefined, |a| self.url(a, env));
                 (app, url, self.member(opts, "method", 0))
             }
-            Via::Url => {
-                let url = arg(0).map_or(Val::Undefined, |a| self.url(a, env));
+            Via::Url | Via::BaseUrl(_) => {
+                let mut url = arg(0).map_or(Val::Undefined, |a| self.url(a, env));
+                let opts = if let Via::BaseUrl(k) = s.via {
+                    let opts = ev(k);
+                    url = with_base_url(self.member(opts.clone(), "baseURL", 0), url);
+                    opts
+                } else {
+                    ev(1)
+                };
                 let (app, path) = invoke_target(url);
-                (app, path, self.member(ev(1), "method", 0))
+                (app, path, self.member(opts, "method", 0))
             }
         }
     }
@@ -2544,7 +2629,7 @@ impl<'m> Ctx<'m> {
                 match site.via {
                     Via::Client(_) => "invoke.client",
                     Via::Header(_) => "invoke.dapr-header",
-                    Via::Url => "invoke.dapr-url",
+                    Via::Url | Via::BaseUrl(_) => "invoke.dapr-url",
                 },
                 site.call,
             ),
@@ -3554,12 +3639,54 @@ enum Pending {
     Auto(Import),
 }
 
+/// A named import of a self-contained constant or function cannot carry
+/// Dapr values from another export in the same file. Keep unknown forms,
+/// references to other bindings, and the marker itself as candidates.
+fn can_supply_dapr(module: &Module, decl: TsNode) -> bool {
+    let value = if decl.kind() == "lexical_declaration"
+        && decl.child(0).is_some_and(|k| k.kind() == "const")
+        && decl.named_child_count() == 1
+    {
+        let Some(v) = decl.named_child(0).and_then(|n| n.field(F::Value)) else {
+            return true;
+        };
+        v
+    } else {
+        decl
+    };
+    let text = &module.src[value.byte_range()];
+    match value.kind() {
+        "string" | "number" | "true" | "false" | "null" => {}
+        "function_declaration" | "function_expression" | "arrow_function" | "object" | "array" => {
+            // Keep expressions that might assemble a marker from fragments.
+            if text.contains('+') || text.contains("${") {
+                return true;
+            }
+            let name = value.field(F::Name);
+            let params = param_names(module, value);
+            let mut refs = Vec::new();
+            all_of(
+                value,
+                &["identifier", "shorthand_property_identifier", "this"],
+                &mut refs,
+            );
+            if refs.iter().any(|r| {
+                Some(*r) != name && !params.iter().any(|p| p == &module.src[r.byte_range()])
+            }) {
+                return true;
+            }
+        }
+        _ => return true,
+    }
+    text.contains(DAPR_BASE) || text.contains("dapr-app-id") || text.contains('\\')
+}
+
 /// What a module exports under a name.
 enum Export {
     /// One of its own declarations or bindings, by its local name: the name a declaration
     /// declares, the binding an export clause names, or `default` for an anonymous default
     /// export.
-    Own(String),
+    Own { local: String, dapr: bool },
     /// A type alone: an interface, a type alias, a `declare` form or a name exported `type`.
     Type,
     /// A name of another module it re-exports, when the module resolves.
@@ -3571,8 +3698,8 @@ enum Export {
 /// Where a name a module exports is defined.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Def {
-    /// In a module, by index.
-    Module(usize),
+    /// In a module, by index, and whether the name may carry a Dapr value.
+    Module(usize, bool),
     /// Nowhere at run time: the name is a type.
     Type,
     /// The rules cannot tell.
@@ -3618,7 +3745,7 @@ fn declaring(
     }
     let e = exports.get(t)?;
     match e.names.get(name) {
-        Some(Export::Own(local)) => Some((t, local.clone())),
+        Some(Export::Own { local, .. }) => Some((t, local.clone())),
         Some(Export::From(Some(target), local)) => declaring(exports, *target, local, seen),
         Some(Export::Type | Export::From(None, _) | Export::Whole(_)) => None,
         // `export *` passes on every name but `default`.
@@ -3668,6 +3795,7 @@ impl ImportScope<'_, '_> {
                     {
                         out.push(Pending::Auto(Import {
                             to: Target::Module(t),
+                            dapr: true,
                             start,
                             end,
                         }));
@@ -3706,6 +3834,7 @@ impl ImportScope<'_, '_> {
             let (start, end) = lines(r);
             out.push(Pending::Auto(Import {
                 to: Target::Module(t),
+                dapr: true,
                 start,
                 end,
             }));
@@ -3743,24 +3872,32 @@ impl ImportScope<'_, '_> {
                 missing.push((start, end, spec.clone()));
             }
             let (Target::Module(t), Some(names)) = (to, names) else {
-                out.push(Import { to, start, end });
+                out.push(Import {
+                    to,
+                    dapr: true,
+                    start,
+                    end,
+                });
                 continue;
             };
-            let mut defining: Vec<usize> = Vec::new();
+            let mut defining: Vec<(usize, bool)> = Vec::new();
             for name in names {
                 seen.clear();
-                let d = match self.defining(t, name, &mut seen) {
-                    Def::Module(d) => d,
+                let (d, dapr) = match self.defining(t, name, &mut seen) {
+                    Def::Module(d, dapr) => (d, dapr),
                     Def::Type => continue,
-                    Def::Unknown => t,
+                    Def::Unknown => (t, true),
                 };
-                if !defining.contains(&d) {
-                    defining.push(d);
+                if let Some((_, any)) = defining.iter_mut().find(|(module, _)| *module == d) {
+                    *any |= dapr;
+                } else {
+                    defining.push((d, dapr));
                 }
             }
-            for d in defining {
+            for (d, dapr) in defining {
                 out.push(Import {
                     to: Target::Module(d),
+                    dapr,
                     start,
                     end,
                 });
@@ -3822,20 +3959,24 @@ impl ImportScope<'_, '_> {
                             Some(Some(Decl::Import(s, imported))) => {
                                 Export::From(resolve_spec(s), imported.clone())
                             }
-                            _ => Export::Own(local),
+                            _ => Export::Own { local, dapr: true },
                         }
                     }
-                    _ => Export::Own(local),
+                    _ => Export::Own { local, dapr: true },
                 };
                 out.add("default".into(), export);
                 continue;
             }
             if let Some(d) = st.field(F::Declaration) {
+                let dapr = can_supply_dapr(module, d);
                 for n in declared_names(module, d) {
                     let export = if ty(d) {
                         Export::Type
                     } else {
-                        Export::Own(n.clone())
+                        Export::Own {
+                            local: n.clone(),
+                            dapr,
+                        }
                     };
                     out.add(n, export);
                 }
@@ -3870,7 +4011,10 @@ impl ImportScope<'_, '_> {
                                 {
                                     Export::Type
                                 }
-                                _ => Export::Own(local.clone()),
+                                _ => Export::Own {
+                                    local: local.clone(),
+                                    dapr: true,
+                                },
                             }
                         };
                         out.add(name, export);
@@ -3905,14 +4049,14 @@ impl ImportScope<'_, '_> {
         }
         let exports = &self.exports[t];
         match exports.names.get(name) {
-            Some(Export::Own(_)) => Def::Module(t),
+            Some(Export::Own { dapr, .. }) => Def::Module(t, *dapr),
             Some(Export::Type) => Def::Type,
             Some(Export::From(Some(target), local)) => match self.defining(*target, local, seen) {
-                Def::Unknown => Def::Module(*target),
+                Def::Unknown => Def::Module(*target, true),
                 d => d,
             },
             Some(Export::From(None, _)) => Def::Unknown,
-            Some(Export::Whole(target)) => target.map_or(Def::Unknown, Def::Module),
+            Some(Export::Whole(target)) => target.map_or(Def::Unknown, |t| Def::Module(t, true)),
             None => exports
                 .stars
                 .iter()
@@ -4953,6 +5097,50 @@ fn url_path(mut parts: Vec<Part>) -> Vec<Part> {
     parts
 }
 
+// A template substitution can contain a fallback base. Inspect each branch
+// without expanding all combinations of the surrounding template.
+fn dapr_url_part(part: &Part) -> bool {
+    match part {
+        // The next parameter can supply the slash after the base.
+        Part::Lit(text) => text.contains(DAPR_INVOKE) || text.ends_with(DAPR_BASE),
+        Part::Alt(branches, _) => branches.iter().flatten().any(dapr_url_part),
+        Part::Hole(_) | Part::Many => false,
+    }
+}
+
+fn has_dapr_url(v: &Val) -> bool {
+    match v {
+        Val::Str(parts) => parts.iter().any(dapr_url_part),
+        Val::Alt(values, _) => values.iter().any(has_dapr_url),
+        _ => false,
+    }
+}
+
+/// Join an options base and a relative request path at one slash. Leave
+/// unrecognized combinations unresolved instead of guessing the destination.
+fn with_base_url<'m>(base: Val<'m>, path: Val<'m>) -> Val<'m> {
+    let Val::Str(mut base) = base else {
+        return Val::Unknown;
+    };
+    let Some(Part::Lit(last)) = base.last_mut() else {
+        return Val::Unknown;
+    };
+    if last.ends_with('/') {
+        last.pop();
+    }
+    let path = to_parts(path);
+    if let Some(Part::Lit(first)) = path.first() {
+        if first.contains("://") || first.starts_with("//") {
+            return Val::Unknown;
+        }
+        if !first.starts_with('/') {
+            last.push('/');
+        }
+    }
+    base.extend(path);
+    Val::Str(merge(base))
+}
+
 /// The app id and path of a Dapr invocation URL: `/v1.0/invoke/<app id>/method/<path>` after
 /// its origin. Unknown when the URL has another form.
 fn invoke_target(url: Val) -> (Val, Val) {
@@ -4963,6 +5151,13 @@ fn invoke_target(url: Val) -> (Val, Val) {
     let Some(Part::Lit(first)) = parts.first() else {
         return (Val::Unknown, Val::Unknown);
     };
+    // A wrapper may take the entire invocation suffix as its argument.
+    // Ask its callers for the value before splitting the app and path.
+    if (first == DAPR_BASE || first == DAPR_INVOKE)
+        && let Some(Part::Hole(Some(p))) = parts.get(1)
+    {
+        return (Val::Param(*p), Val::Param(*p));
+    }
     let Some(rest) = first.strip_prefix(DAPR_INVOKE) else {
         return (Val::Unknown, Val::Unknown);
     };
@@ -5324,6 +5519,14 @@ fn scope_decls<'m>(m: &'m Module, set: &HashSet<&str>, scope: TsNode<'m>) -> Dec
                                 .or_insert_with(|| {
                                     Some(Decl::Import(spec.clone(), "default".into()))
                                 });
+                        }
+                        "namespace_import" if !type_only(st) => {
+                            if let Some(local) =
+                                kids(c).into_iter().find(|n| n.kind() == "identifier")
+                            {
+                                out.entry(m.src[local.byte_range()].to_string())
+                                    .or_insert_with(|| Some(Decl::Namespace(spec.clone())));
+                            }
                         }
                         "named_imports" => {
                             let mut sc = c.walk();

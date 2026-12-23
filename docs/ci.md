@@ -23,8 +23,6 @@ This workflow checks a consumer repository (`shop`) against a portable graph pub
 
 The job compares the pull request merge commit (`github.sha`) against its first parent (`HEAD^1`, the base branch tip) using `fetch-depth: 2`. Both commits contain everything already merged to the base branch, so base changes never appear as removals and conflicts with recent base commits surface immediately. A single `diff --fail-on-new` invocation uses the base policy for both graphs and reuses unchanged inputs. Run [model review](model.md#run-the-review) and the check job periodically to catch deadlines between commits.
 
-Fork pull requests lack secrets and receive a read-only token, so `if:` skips the job for forks instead of exposing secrets via `pull_request_target`. Run checks on the base branch after merging fork pull requests.
-
 ```yaml
 name: Interfaces
 on: pull_request

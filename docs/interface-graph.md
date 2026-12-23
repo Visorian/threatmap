@@ -31,7 +31,7 @@ The first line is a header (`"type": "graph"`) containing the format version, re
 
 ### Input coverage
 
-Rebuild snapshots and republish portable graphs for graph rules v13. The graph header and each entry in `flows --json`'s `repos` include `coverage`. The diff JSON includes repository lists for both revisions under `coverage.base` and `coverage.head`.
+Rebuild snapshots and republish portable graphs for graph rules v14. The graph header and each entry in `flows --json`'s `repos` include `coverage`. The diff JSON includes repository lists for both revisions under `coverage.base` and `coverage.head`.
 
 - `tracked` counts regular Git blobs. Symlinks and submodules are outside that count.
 - `selected` counts paths chosen by the graph rules. `read` counts the selected files whose contents were read.
@@ -59,7 +59,7 @@ Each node, edge, and unresolved site records the rule that produced it.
 | --- | --- |
 | `route.nitro`, `route.reexport` | Route files and re-exported handlers. Calls reach the requested route first, then its handler |
 | `invoke.client` | Calls to client functions configured in `[[clients]]` |
-| `invoke.dapr-header`, `invoke.dapr-url` | Dapr invocations by header or URL, including local and imported URL constants. For client options and batches, Threatmap checks `url`, `baseURL` and direct array entries. It reports an unresolved site when the final request is unknown |
+| `invoke.dapr-header`, `invoke.dapr-url` | Dapr invocations by header or URL. Threatmap follows named and namespace imports, checks `url`, `baseURL` and direct batch entries, and joins a relative request path to the `baseURL` in its options |
 | `invoke.wrapper` | Invocations whose service, method, or path comes from callers, followed up to three calls out |
 | `http.client` | Requests built as `${base}/prefix${path}` by a helper, linked to the matching route or recorded as an endpoint |
 | `operation.define`, `operation.route` | Operations declared by `[[operations]]` functions and the routes serving them |
@@ -72,6 +72,8 @@ Each node, edge, and unresolved site records the rule that produced it.
 | `guard.middleware`, `guard.call`, `guard.option` | Declared guards and the routes they cover (see [Guards](extraction.md#guards)) |
 | `egress.call` | Unresolved sites for network calls outside declared clients (see [Egress](extraction.md#egress)) |
 | `module.import` | Route-to-module `imports` edges, shared-module `runs-in` edges, and unresolved local imports (see [Imports](extraction.md#imports)) |
+
+Dapr detection looks for the literal text `dapr-app-id` or `/v1.0/invoke` in the calling module or one of its direct or indirect imports. Threatmap reports an unresolved site if it recognizes a call but cannot determine its destination. Dynamic imports, headers passed as arrays of pairs and URLs built entirely at runtime can escape detection. Configure [egress](extraction.md#egress) to flag calls to known network functions outside declared clients.
 
 ## Consistency checks
 
