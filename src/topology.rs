@@ -284,8 +284,8 @@ pub enum Reason {
     EntryPointTarget,
     NotInGraph,
     AmbiguousName,
+    TransportUnknown,
     RequestUnknown,
-    PortUnknown,
     AmbiguousCaller,
     UnknownCallee,
     UnresolvedCall,
@@ -299,8 +299,8 @@ impl Reason {
             Self::EntryPointTarget => "entry_point_target",
             Self::NotInGraph => "not_in_graph",
             Self::AmbiguousName => "ambiguous_name",
+            Self::TransportUnknown => "transport_unknown",
             Self::RequestUnknown => "request_unknown",
-            Self::PortUnknown => "port_unknown",
             Self::AmbiguousCaller => "ambiguous_caller",
             Self::UnknownCallee => "unknown_callee",
             Self::UnresolvedCall => "unresolved_call",
@@ -434,17 +434,6 @@ impl Connection {
             (Fit::Yes, Fit::Yes) => Fit::Yes,
             _ => Fit::Maybe,
         }
-    }
-
-    /// Whether both declare a protocol or a port and another one, which only the graph could tell
-    /// apart and does not.
-    fn elsewhere(&self, other: &Self) -> bool {
-        self.port.zip(other.port).is_some_and(|(a, b)| a != b)
-            || self
-                .protocol
-                .as_ref()
-                .zip(other.protocol.as_ref())
-                .is_some_and(|(a, b)| !a.eq_ignore_ascii_case(b))
     }
 
     /// What it declares of its requests, else its id.
@@ -911,15 +900,12 @@ pub fn compare<'a>(t: &'a Topology, w: &World) -> Comparison<'a> {
                         this.id
                     ),
                 )
-            } else if let Some((other, _)) = fits
-                .iter()
-                .find(|(x, _)| this.elsewhere(&t.connections[*x]))
-            {
+            } else if this.protocol.is_some() || this.port.is_some() {
                 (
-                    Reason::PortUnknown,
+                    Reason::TransportUnknown,
                     format!(
-                        "the call may be {:?} or {:?}, and the graph holds no protocol or port",
-                        this.id, t.connections[*other].id
+                        "the graph holds no protocol or port to compare with those of {:?}",
+                        this.id
                     ),
                 )
             } else {

@@ -189,6 +189,8 @@ struct Diagram {
     unresolved: usize,
     mapped: bool,
     declared: bool,
+    /// Lay it out along its connections instead of in columns of groups.
+    flow: bool,
 }
 
 #[derive(Default)]
@@ -637,6 +639,7 @@ impl Diagram {
         selected: Option<&BTreeSet<(R, R)>>,
     ) {
         let found = topology::compare(t, w);
+        self.flow = selected.is_none();
         self.notes
             .push_str(&format!("- Declared topology · {}\n", found.summary()));
         for (_, what) in &found.gaps {
@@ -719,7 +722,9 @@ impl Diagram {
     fn write(&self, dir: &Path, name: &str, base: Option<&Self>) -> Result<()> {
         // Stack the overview's role groups to leave room for decision titles.
         // Individual decisions keep their flow layout.
-        let mut source = if self.declared && self.groups.keys().all(Option::is_none) {
+        // A topology's opposite connections need the room to keep both labels off the nodes.
+        let mut source = if self.flow || (self.declared && self.groups.keys().all(Option::is_none))
+        {
             String::new()
         } else {
             String::from("# layout: architecture\n")

@@ -96,14 +96,13 @@ fn declared() -> Value {
         "connections": [
             plain("open-store", "public", "store"),
             connection("read-secret", "store", "vault", json!({
-                "protocol": "https", "port": 8443, "methods": ["GET"], "paths": ["/secret"],
+                "methods": ["GET"], "paths": ["/secret"],
                 "source": "platform/store.json#egress",
             })),
             plain("unused", "vault", "ledger"),
             plain("grant-only", "vault", "store"),
             connection("main-account", "store", "ledger", json!({"paths": ["/accounts/main"]})),
             connection("files", "office", "archive", json!({"port": 443})),
-            connection("files-admin", "office", "archive", json!({"port": 9443})),
             plain("log", "office", "audit"),
             plain("rates", "office", "depot"),
             plain("any", "audit", "depot"),
@@ -205,9 +204,8 @@ fn every_group_and_reason_is_reported_and_changes_nothing_else() {
     let expected = [
         ("main-account", "request_unknown"),
         ("services/plaza/routes/account.get.ts", "request_unknown"),
-        ("files", "port_unknown"),
-        ("files-admin", "port_unknown"),
-        ("services/office/routes/files.get.ts", "port_unknown"),
+        ("files", "transport_unknown"),
+        ("services/office/routes/files.get.ts", "transport_unknown"),
         ("log", "ambiguous_caller"),
         ("lib/log.ts", "ambiguous_caller"),
         ("rates", "unknown_callee"),
@@ -223,13 +221,12 @@ fn every_group_and_reason_is_reported_and_changes_nothing_else() {
     let expected = expected.map(|(k, v)| (k.to_string(), v.to_string()));
     assert_eq!(reasons(&t), BTreeMap::from(expected));
 
-    // The port is declared data: nothing else competes for the call, so it decides nothing.
     let secret = t["matched"].as_array().unwrap();
     let secret = secret
         .iter()
         .find(|r| r["connection"]["id"] == "read-secret")
         .unwrap();
-    assert_eq!(secret["connection"]["port"], 8443);
+    assert_eq!(secret["connection"]["paths"], json!(["/secret"]));
     assert_eq!(secret["connection"]["source"], "platform/store.json#egress");
     assert_eq!(
         secret["from"],
@@ -284,22 +281,27 @@ fn every_group_and_reason_is_reported_and_changes_nothing_else() {
     }
 }
 
-#[test]
-fn methods_and_paths_match_only_what_a_route_proves() {
-    let tmp = TempDir::new("topology-requests");
-    let repo = tmp.path("shop");
-    init(&repo, CONVENTIONS);
-    service(&repo, "plaza");
-    service(&repo, "vault");
+/// `plaza` posts to `/orders/{}` of `vault`.
+fn orders(repo: &Path) {
+    init(repo, CONVENTIONS);
+    service(repo, "plaza");
+    service(repo, "vault");
     write(
-        &repo,
+        repo,
         "services/plaza/routes/order.get.ts",
         "export default defineEventHandler((event) =>
   callService('vault', `/orders/${encodeURIComponent(getQuery(event).id)}`, { method: 'POST' }))
 ",
     );
-    write(&repo, "services/vault/routes/orders/[id].post.ts", HANDLER);
-    commit_all(&repo, "orders");
+    write(repo, "services/vault/routes/orders/[id].post.ts", HANDLER);
+    commit_all(repo, "orders");
+}
+
+#[test]
+fn methods_and_paths_match_only_what_a_route_proves() {
+    let tmp = TempDir::new("topology-requests");
+    let repo = tmp.path("shop");
+    orders(&repo);
     let cases = [
         (json!({}), "matched"),
         (json!({"methods": ["GET", "POST"]}), "matched"),
@@ -344,6 +346,57 @@ fn methods_and_paths_match_only_what_a_route_proves() {
     let t = compared(&[at], &topology(&tmp, &doc));
     assert_eq!(reasons(&t)["post"], "request_unknown");
     assert_eq!(ids(&t, "declared_only"), set(&["other"]));
+}
+
+#[test]
+fn a_declared_port_or_protocol_keeps_a_fitting_call_from_matching() {
+    let tmp = TempDir::new("topology-transport");
+    let repo = tmp.path("shop");
+    orders(&repo);
+    let compare = |connections: Value| {
+        let doc = json!({
+            "schema": "threatmap.topology/v1",
+            "elements": [{"id": "plaza", "kind": "service"}, {"id": "vault", "kind": "service"}],
+            "connections": connections,
+        });
+        compared(&[repo.to_str().unwrap()], &topology(&tmp, &doc))
+    };
+    const SITE: &str = "services/plaza/routes/order.get.ts";
+    for (key, value) in [("port", json!(5672)), ("protocol", json!("amqp"))] {
+        let mut order = connection(
+            "order",
+            "plaza",
+            "vault",
+            json!({"paths": ["/orders/{id}"]}),
+        );
+        order[key] = value.clone();
+        let t = compare(json!([order]));
+        let unknown = [("order", "transport_unknown"), (SITE, "transport_unknown")];
+        let unknown = unknown.map(|(k, v)| (k.to_string(), v.to_string()));
+        assert_eq!(reasons(&t), BTreeMap::from(unknown));
+        for group in ["matched", "declared_only", "code_only"] {
+            assert_eq!(t[group], json!([]), "{group}");
+        }
+        let declared = &t["not_comparable"][0];
+        assert_eq!(declared["connection"][key], value);
+        assert_eq!(declared["requests"], json!(["POST /orders/{}"]));
+        assert_eq!(declared["cites"][0]["path"], SITE);
+
+        // Another connection without a transport covers the call and settles nothing here.
+        let t = compare(json!([
+            order,
+            connection("any", "plaza", "vault", json!({}))
+        ]));
+        assert_eq!(ids(&t, "matched"), set(&["any"]));
+        assert_eq!(reasons(&t).len(), 1);
+        assert_eq!(reasons(&t)["order"], "transport_unknown");
+
+        // A request it rules out is not the connection, whatever the transport.
+        order["methods"] = json!(["GET"]);
+        let t = compare(json!([order]));
+        assert_eq!(ids(&t, "declared_only"), set(&["order"]));
+        assert_eq!(t["code_only"][0]["requests"], json!(["POST /orders/{}"]));
+    }
 }
 
 #[test]
@@ -684,17 +737,28 @@ fn a_diagram_shows_declared_elements_and_marks_both_mismatches() {
         assert!(source.contains(line), "{line}: {source}");
     }
     for line in [
-        "@service-plaza->service-vault Declared connection read-secret · https 8443 GET /secret\n",
+        "@service-plaza->service-vault Declared connection read-secret · GET /secret\n",
+        "@service-office->service-archive Declared connection files · 443 · not comparable",
         "@service-plaza->service-ledger GET /balance · code only\n",
         "@service-vault->service-ledger Declared connection unused · declared only\n",
-        "- Declared topology · 2 matched, 2 declared only, 1 code only, 16 not comparable\n",
+        "- Declared topology · 2 matched, 2 declared only, 1 code only, 15 not comparable\n",
     ] {
         assert!(notes.contains(line), "{line}: {notes}");
     }
 
-    // A filter keeps its selection and marks only that.
+    // Both labels of opposite connections stay legible in the flow layout, zones included.
+    const COLUMNS: &str = "# layout: architecture\n";
+    let [undeclared, _] = draw("undeclared", &[]);
+    assert!(undeclared.starts_with(COLUMNS));
+    assert!(source.starts_with("[[unclassified: Unclassified]]\n"));
+    draw("compared", &["--topology", &file, "--base", "HEAD"]);
+    let before = std::fs::read_to_string(tmp.path("compared/before.txt")).unwrap();
+    assert_eq!(before, source);
+
+    // A filter keeps its selection and layout, and marks only that.
     let filter = ["--from", "service:plaza", "--to", "service:ledger"];
     let [bare, _] = draw("bare", &filter);
+    assert!(bare.starts_with(COLUMNS));
     let [marked, _] = draw("marked", &[&filter[..], &["--topology", &file]].concat());
     assert_eq!(
         marked

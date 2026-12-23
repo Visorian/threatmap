@@ -142,7 +142,7 @@
             "required": ["reason", "what"],
             "properties": {
               "reason": {
-                "description": "data_store, external_system, entry_point_target, not_in_graph, ambiguous_name, request_unknown, port_unknown, ambiguous_caller, unknown_callee or unresolved_call. Later versions can add codes.",
+                "description": "data_store, external_system, entry_point_target, not_in_graph, ambiguous_name, transport_unknown, request_unknown, ambiguous_caller, unknown_callee or unresolved_call. Later versions can add codes.",
                 "type": "string"
               },
               "what": { "type": "string" }

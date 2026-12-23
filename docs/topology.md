@@ -25,7 +25,7 @@ The format is `threatmap.topology/v1`, described by [topology.v1.json](schemas/t
   ],
   "connections": [
     { "id": "open-store", "from": "public", "to": "store" },
-    { "id": "place-order", "from": "store", "to": "orders", "protocol": "https", "port": 8443, "methods": ["POST"], "paths": ["/orders", "/orders/{id}"] },
+    { "id": "place-order", "from": "store", "to": "orders", "methods": ["POST"], "paths": ["/orders", "/orders/{id}"] },
     { "id": "order-rows", "from": "orders", "to": "orders-db", "protocol": "tcp", "port": 5432 }
   ]
 }
@@ -54,15 +54,15 @@ Threatmap exits `2` on an unknown field or version, a repeated ID or a connectio
 | `entry_point_target` | The connection leads to an entry point. The graph records what gateways expose, not who calls them. |
 | `not_in_graph` | No loaded graph holds code of the service, or the gateway. |
 | `ambiguous_name` | Several repositories use the name, or two elements name the same service. |
+| `transport_unknown` | The call fits the connection, but the connection declares a protocol or port. The graph holds neither. |
 | `request_unknown` | The route's method or path template does not show whether the request is within `methods` and `paths`. |
-| `port_unknown` | The call fits two connections with different protocols or ports. |
 | `ambiguous_caller` | The call is in shared code that no service or several services import. |
 | `unknown_callee` | No single route is known for the request. |
 | `unresolved_call` | Threatmap could not read the call or the route table entry. |
 
 A call that Threatmap cannot assign has its own entry. A connection it could belong to is also not comparable, unless another call matches it.
 
-Protocol and port are declared data. The graph holds neither, so a match does not confirm them.
+A connection that declares `protocol` or `port` never matches. Threatmap keeps both in the output and cites the calls that fit the rest of the connection. If no call fits its services, methods and paths, the connection is still `declared_only`. Leave the two fields out to compare services, methods and paths alone.
 
 `complete` is `false` when a repository has skipped files or no interface graph. `gaps` then says which, and every group may miss relationships.
 
