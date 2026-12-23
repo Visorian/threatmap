@@ -19,6 +19,8 @@ to = ["service:vault"]
 "#;
 const MODEL: &str = "### AC-1 Access\nCode: `lib/**`, `tools/run.sh`\nTests: `checks/**`\n\n### AC-2 Notes\nCode: `notes/**`\n";
 
+type HeaderEdit<'a> = &'a dyn Fn(&mut Value);
+
 /// A repository with a model beside it, and the graphs saved from it.
 struct Shop {
     tmp: TempDir,
@@ -483,7 +485,9 @@ fn hidden_evidence_needs_a_graph_of_head_with_the_conventions_of_base() {
 
     // Each way the third graph can be the wrong one.
     let other = shop.file("other.toml", "");
-    let tree = |h: &mut Value| h["comparison"]["tree"]["lib/new.ts"] = json!("100644 0");
+    let tree = |h: &mut Value| {
+        h["comparison"]["tree"]["tools/run.sh"] = json!(format!("100755 {}", "0".repeat(40)))
+    };
     for (graph, why) in [
         (shop.graph("a.graph", &base, &by_base), "not head"),
         (
@@ -947,4 +951,88 @@ fn two_archives_a_json_model_and_a_topology_give_the_report_of_a_checkout() {
         }
     }
     assert_eq!(got, expected);
+}
+
+#[test]
+fn inputs_that_contradict_their_graph_are_refused() {
+    let shop = Shop::new("saved-inconsistent");
+    let repo = &shop.repo;
+    // Neither a submodule nor a symbolic link counts as a tracked file.
+    std::fs::create_dir(repo.join("vendored")).unwrap();
+    let submodule = format!("160000,{},vendored", "1".repeat(40));
+    git(repo, &["update-index", "--add", "--cacheinfo", &submodule]);
+    std::os::unix::fs::symlink("nowhere", repo.join("link")).unwrap();
+    let base = commit_all(repo, "base");
+    std::fs::remove_file(repo.join("lib/limit.ts")).unwrap();
+    let head = commit_all(repo, "drop a mapped file");
+    let case = shop.case(&base, &head, None);
+    shop.same(&case);
+    let text = std::fs::read_to_string(&case.graphs[1]).unwrap();
+    assert!(text.contains("\"vendored\":\"160000 ") && text.contains("\"link\":\"120000 "));
+    let explicit = [
+        "--comparison",
+        "--conventions",
+        &shop.file("same.toml", CONVENTIONS),
+    ];
+    let hidden = shop.graph("hidden.graph", &head, &explicit);
+    let (old, new) = (&case.graphs[1], &case.graphs[3]);
+    // A graph built with a local file cites that file, and is as good as the others.
+    let args = ["--base-graph", old, "--head-graph", &hidden].map(str::to_owned);
+    run(shop.offline("diff", &args, &[]));
+
+    let edits: [(&str, HeaderEdit); 11] = [
+        ("`format_id`", &|h| {
+            h["format_id"] = json!("2-0000000000000000")
+        }),
+        ("`format_id`", &|h| drop(remove(h, "format_id"))),
+        ("`coverage.tracked`", &|h| {
+            let name = "services/vault/routes/secret.get.ts";
+            drop(remove(&mut h["comparison"]["tree"], name));
+        }),
+        ("no mode and object ID", &|h| {
+            h["comparison"]["tree"]["tools/run.sh"] = json!("100644 0")
+        }),
+        ("`checks_file`", &|h| {
+            h["comparison"]["checks_file"] = Value::Null
+        }),
+        ("`checks_file`", &|h| {
+            h["comparison"]["checks_file"]["text"] = json!("")
+        }),
+        ("`conventions_file`", &|h| {
+            // Another regular file keeps the count.
+            let blob = remove(&mut h["comparison"]["tree"], CONVENTIONS_FILE);
+            h["comparison"]["tree"]["other"] = blob;
+        }),
+        ("`conventions_source`", &|h| h["conventions"] = Value::Null),
+        ("`conventions_source`", &|h| drop(remove(h, "conventions"))),
+        ("`conventions_source`", &|h| {
+            drop(remove(h, "conventions_source"))
+        }),
+        ("`conventions_source`", &|h| {
+            h["conventions"] = Value::Null;
+            h["conventions_source"] = json!("none: every preset, no repository conventions");
+        }),
+    ];
+    for (why, edit) in edits {
+        for (i, graph) in [old, new, &hidden].into_iter().enumerate() {
+            let bad = shop.edited(graph, "bad.graph", edit);
+            let mut graphs = [old, new, &hidden];
+            graphs[i] = &bad;
+            let args = ["--base-graph", graphs[0], "--head-graph", graphs[1]];
+            let args = args.map(str::to_owned);
+            let err = shop.refused("diff", &args, &["--hidden-graph", graphs[2]]);
+            assert!(
+                err.contains(why) && err.contains("bad.graph"),
+                "{why}: {err}"
+            );
+        }
+    }
+
+    // Joining a graph reads neither field.
+    let older = shop.edited(old, "older.graph", |h| {
+        for key in ["format_id", "conventions", "comparison"] {
+            remove(h, key);
+        }
+    });
+    run(plain(&["flows", "--json", "--graph", &older]));
 }

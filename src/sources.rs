@@ -13,8 +13,9 @@
 
 use crate::checkout::{GraphFiles, graph_with};
 use crate::checks::Checks;
+use crate::conventions;
 use crate::evidence::{Digests, Pinned, Selector};
-use crate::files::{Export, Files, RevisionSource};
+use crate::files::{Export, Files, RevisionSource, blob_id};
 #[cfg(feature = "full")]
 use crate::flows::workspace_name;
 use crate::flows::{Repo, checkout_name, parse_db};
@@ -24,7 +25,7 @@ use crate::snapshot::Workspace;
 use crate::util::Args;
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Deserializer, Serialize};
-use serde_json::json;
+use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
@@ -417,6 +418,23 @@ fn nullable<'de, D: Deserializer<'de>, T: Deserialize<'de>>(d: D) -> Result<Opti
     Option::deserialize(d)
 }
 
+/// An optional field that tells null from absent.
+fn present<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Value>, D::Error> {
+    Value::deserialize(d).map(Some)
+}
+
+/// The object ID of a tree entry, `<mode> <object ID>`, and whether it is of a regular file.
+fn tree_entry(entry: &str) -> Option<(&str, bool)> {
+    let (mode, oid) = entry.split_once(' ')?;
+    let regular = match mode {
+        "100644" | "100755" => true,
+        "120000" | "160000" => false,
+        _ => return None,
+    };
+    let hex = |b| matches!(b, b'0'..=b'9' | b'a'..=b'f');
+    (oid.len() == 40 && oid.bytes().all(hex)).then_some((oid, regular))
+}
+
 impl Collected {
     pub fn new(policy: &Checks, digests: &Digests) -> Self {
         Self {
@@ -441,6 +459,60 @@ impl Collected {
 }
 
 impl Inputs {
+    /// Refuses inputs that contradict each other or the header they came with, since a path or
+    /// file missing here would pass for one that did not change.
+    fn check(&self, h: &Header) -> Result<()> {
+        let mut regular = 0;
+        for (path, entry) in self.tree.iter().chain(&self.tree_escaped) {
+            let (_, file) = tree_entry(entry).with_context(|| {
+                format!("the entry {entry:?} of {path:?} is no mode and object ID")
+            })?;
+            regular += usize::from(file);
+        }
+        ensure!(
+            regular == h.coverage.tracked,
+            "`tree` and `tree_escaped` hold {regular} regular files, but `coverage.tracked` is {}",
+            h.coverage.tracked
+        );
+        for (field, path, file) in [
+            (
+                "conventions_file",
+                conventions::FILE,
+                &self.conventions_file,
+            ),
+            ("checks_file", crate::checks::FILE, &self.checks_file),
+        ] {
+            let tracked = self.tree.get(path).and_then(|e| tree_entry(e)).map(|e| e.0);
+            ensure!(
+                file.as_ref().map(|f| f.blob.as_str()) == tracked
+                    && file
+                        .as_ref()
+                        .is_none_or(|f| blob_id(f.text.as_bytes()) == f.blob),
+                "`{field}` is not the {path} that `tree` holds"
+            );
+        }
+        let used = conventions::described(&h.conventions_source);
+        ensure!(
+            conventions::describe(&used) == h.conventions_source
+                && h.conventions == Some(json!(used.as_ref().map(|(_, blob)| blob))),
+            "`conventions` and `conventions_source` are absent or disagree"
+        );
+        // Without --conventions, the graph was built with the file the revision carries.
+        let own = self
+            .conventions_file
+            .as_ref()
+            .map(|f| (conventions::cite(&h.revision), f.blob.clone()));
+        let explicit = used
+            .as_ref()
+            .is_some_and(|(cite, _)| !cite.starts_with(&conventions::cite("")));
+        ensure!(
+            explicit || used == own,
+            "`conventions_source` is not the {} of the revision",
+            conventions::FILE
+        );
+        Ok(())
+    }
+
     /// The evidence as a checkout gives it, without the references behind a digest.
     pub fn digests(&self) -> Result<Digests> {
         self.evidence
@@ -476,11 +548,16 @@ pub struct Header {
     rules: String,
     #[serde(default)]
     conventions_source: String,
+    /// Only a comparison checks these two, so other readers take files without them.
+    #[serde(default, deserialize_with = "present")]
+    conventions: Option<Value>,
+    #[serde(default, deserialize_with = "present")]
+    format_id: Option<Value>,
     /// The SHA-256 of the whole file, set once it is read.
     #[serde(skip)]
     sha256: String,
     /// Kept as it is until [`Header::inputs`] can say what is wrong with it.
-    comparison: Option<serde_json::Value>,
+    comparison: Option<Value>,
     coverage: graph::Coverage,
     /// Lines of each kind the file holds, so a truncated file is refused.
     nodes: usize,
@@ -502,14 +579,24 @@ impl Header {
 /// The repository of a graph file written for a comparison, and what the comparison reads.
 pub fn read_comparison(path: &Path) -> Result<(Repo, Inputs)> {
     let (h, g) = read(path)?;
+    let id = format_id();
+    ensure!(
+        h.format_id == Some(json!(id)),
+        "{} has the `format_id` {}; a comparison reads {id:?}",
+        path.display(),
+        h.format_id.as_ref().unwrap_or(&Value::Null)
+    );
     let inputs = h.inputs(path)?.with_context(|| {
         format!(
             "{} holds no comparison inputs; write it with `threatmap graph --comparison --out`",
             path.display()
         )
     })?;
+    inputs
+        .check(&h)
+        .with_context(|| format!("the comparison inputs of {} are unusable", path.display()))?;
     let repo = Repo {
-        conventions: crate::conventions::described(&h.conventions_source),
+        conventions: conventions::described(&h.conventions_source),
         name: h.repo,
         revision: h.revision,
         revision_source: h.revision_source,

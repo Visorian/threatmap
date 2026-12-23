@@ -78,6 +78,8 @@ The header then has a `comparison` object with these fields:
 
 `--checks` names the policy whose accept entries supply the evidence selectors. Without it, they come from the revision's own checks. Give every graph of a comparison the policy that will judge it. A selector the policy did not name was never collected. Reports say so instead of claiming that it matched nothing.
 
+A comparison checks these fields before it uses them. The regular files in `tree` and `tree_escaped` must add up to `coverage.tracked`. The two root files must match their entries in `tree`, and the header's `conventions` and `conventions_source` must agree with each other. Without `--conventions`, they must also name the revision's own file. This finds a damaged or incomplete file. It does not prove who wrote it, so take graph files only from a source you trust.
+
 The file lists every path in the repository and holds the text of both configuration files. Restrict it to people who may read the repository.
 
 An archive or a directory does not record the commits of submodules. Write both graphs from a checkout if a change to a submodule matters. Do not mix a checkout with the other two, or every submodule counts as changed.

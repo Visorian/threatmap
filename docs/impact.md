@@ -68,7 +68,7 @@ The changes, findings, affected decisions and verdict equal those of a checkout.
 - `impact` and `report` need `--external-model`, because a graph holds no threat model. Its history is not compared, as for any [external model](model.md#models-outside-the-repository).
 - `--repo`, `--base`, `--head`, `--conventions`, `--threat-model` and `--graph-out` do not apply.
 
-Threatmap exits `2` when the files have different format IDs or repository names, or when one lacks comparison inputs. The message names what is missing.
+Threatmap exits `2` when a file has another format ID than this release, no comparison inputs, or inputs that [contradict each other](interface-graph.md#comparison-inputs). It also exits `2` when the repository names differ. The message names the file and the problem.
 
 ### When the target has moved on
 
