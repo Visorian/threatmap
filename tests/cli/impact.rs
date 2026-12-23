@@ -459,6 +459,25 @@ export default defineEventHandler(() => invoke('/vault/method/secret'))
 }
 
 #[test]
+fn strict_impact_blocks_a_template_with_a_possible_dapr_base() {
+    let tmp = TempDir::new("impact-dapr-fallback");
+    let repo = tmp.path("shop");
+    strict_shop(&repo);
+    let base = commit_all(&repo, "before the request");
+    write(
+        &repo,
+        "services/plaza/routes/home.get.ts",
+        "const base = settings.origin || 'http://localhost:3500/v1.0/invoke/'
+export default defineEventHandler(() => $fetch(`${base}vault/method/secret`))
+",
+    );
+    let head = commit_all(&repo, "request with a fallback origin");
+    let blocked = strict(&repo, &base, &head, 1);
+    assert_eq!(blocked["gate"]["verdict"], "fail", "{blocked}");
+    assert_eq!(blocked["checks"]["unresolved"]["count"], 1, "{blocked}");
+}
+
+#[test]
 fn strict_impact_detects_a_change_in_dapr_client_options() {
     let tmp = TempDir::new("impact-dapr");
     let repo = tmp.path("shop");

@@ -5097,17 +5097,20 @@ fn url_path(mut parts: Vec<Part>) -> Vec<Part> {
     parts
 }
 
-// Adjacent literals are merged. A part ending at the base can be followed
-// by a parameter that supplies the slash, or be a client base on its own.
-fn dapr_url_part(text: &str) -> bool {
-    text.contains(DAPR_INVOKE) || text.ends_with(DAPR_BASE)
+// A template substitution can contain a fallback base. Inspect each branch
+// without expanding all combinations of the surrounding template.
+fn dapr_url_part(part: &Part) -> bool {
+    match part {
+        // The next parameter can supply the slash after the base.
+        Part::Lit(text) => text.contains(DAPR_INVOKE) || text.ends_with(DAPR_BASE),
+        Part::Alt(branches, _) => branches.iter().flatten().any(dapr_url_part),
+        Part::Hole(_) | Part::Many => false,
+    }
 }
 
 fn has_dapr_url(v: &Val) -> bool {
     match v {
-        Val::Str(parts) => parts
-            .iter()
-            .any(|p| matches!(p, Part::Lit(l) if dapr_url_part(l))),
+        Val::Str(parts) => parts.iter().any(dapr_url_part),
         Val::Alt(values, _) => values.iter().any(has_dapr_url),
         _ => false,
     }
