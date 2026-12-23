@@ -48,6 +48,10 @@
     "findings": {
       "description": "How many findings fail the check.",
       "$ref": "common.v1.json#/$defs/count"
+    },
+    "topology": {
+      "description": "Present with --topology. The declared topology compared with the code. It changes no finding.",
+      "$ref": "#/$defs/topology"
     }
   },
   "$defs": {
@@ -93,6 +97,103 @@
         "at": { "type": "string" },
         "owner": { "type": "string" },
         "expires": { "$ref": "common.v1.json#/$defs/date" }
+      }
+    },
+    "topology": {
+      "type": "object",
+      "required": ["source", "sha256", "complete", "gaps", "matched", "declared_only", "code_only", "not_comparable"],
+      "properties": {
+        "source": { "type": "string" },
+        "sha256": { "$ref": "common.v1.json#/$defs/sha256" },
+        "complete": {
+          "description": "False when gaps holds an entry. The graph may then miss relationships in every group.",
+          "type": "boolean"
+        },
+        "gaps": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["code", "what"],
+            "properties": {
+              "code": {
+                "description": "graph_empty or inputs_skipped. Later versions can add codes.",
+                "type": "string"
+              },
+              "what": { "type": "string" }
+            }
+          }
+        },
+        "matched": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/relationship", "properties": { "connection": { "type": "object" } } }
+        },
+        "declared_only": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/relationship", "properties": { "connection": { "type": "object" } } }
+        },
+        "code_only": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/relationship", "properties": { "connection": { "type": "null" } } }
+        },
+        "not_comparable": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/relationship",
+            "required": ["reason", "what"],
+            "properties": {
+              "reason": {
+                "description": "data_store, external_system, entry_point_target, not_in_graph, ambiguous_name, transport_unknown, request_unknown, ambiguous_caller, unknown_callee or unresolved_call. Later versions can add codes.",
+                "type": "string"
+              },
+              "what": { "type": "string" }
+            }
+          }
+        }
+      }
+    },
+    "relationship": {
+      "type": "object",
+      "required": ["connection", "from", "to", "requests", "cites"],
+      "properties": {
+        "connection": {
+          "description": "The declared connection, or null for a relationship found in code.",
+          "anyOf": [{ "$ref": "#/$defs/connection" }, { "type": "null" }]
+        },
+        "from": { "$ref": "#/$defs/end" },
+        "to": { "$ref": "#/$defs/end" },
+        "requests": {
+          "description": "The method and path template of each request in code. * is an unknown method.",
+          "$ref": "common.v1.json#/$defs/strings"
+        },
+        "cites": { "$ref": "common.v1.json#/$defs/cites" }
+      }
+    },
+    "end": {
+      "description": "Null when the caller or callee is not known to be one service or gateway.",
+      "type": ["object", "null"],
+      "required": ["id", "kind", "repo", "graph_name"],
+      "properties": {
+        "id": {
+          "description": "The element of the topology, or null when none or several name it.",
+          "type": ["string", "null"]
+        },
+        "kind": { "enum": ["service", "entry_point", "data_store", "external_system"] },
+        "repo": { "type": ["string", "null"] },
+        "graph_name": { "type": ["string", "null"] },
+        "source": { "type": "string" }
+      }
+    },
+    "connection": {
+      "description": "The connection as declared, without the IDs of its ends.",
+      "type": "object",
+      "required": ["id"],
+      "properties": {
+        "id": { "type": "string" },
+        "protocol": { "type": "string" },
+        "port": { "type": "integer" },
+        "methods": { "$ref": "common.v1.json#/$defs/strings" },
+        "paths": { "$ref": "common.v1.json#/$defs/strings" },
+        "source": { "type": "string" }
       }
     }
   }

@@ -80,7 +80,7 @@ pub(crate) fn init(repo: &Path, conventions: &str) {
 
 /// `plaza` calls `vault` directly, through an OpenAPI client and through a route re-exporting a
 /// handler; `vault` calls `ledger`; the ACL lets `plaza` and `ledger` call `vault`.
-fn vault_shop(repo: &Path) -> String {
+pub(crate) fn vault_shop(repo: &Path) -> String {
     init(repo, CONVENTIONS);
     for s in ["plaza", "vault", "ledger"] {
         service(repo, s);

@@ -919,7 +919,7 @@ fn key(w: &World, n: R) -> String {
 
 /// The service running an unresolved site: the one it records, else that of a node citing its
 /// file.
-fn site_caller(w: &World, r: usize, i: usize) -> Option<String> {
+pub(crate) fn site_caller(w: &World, r: usize, i: usize) -> Option<String> {
     let u = &w.repos[r].g.unresolved[i];
     u.caller.clone().or_else(|| {
         w.repos[r]

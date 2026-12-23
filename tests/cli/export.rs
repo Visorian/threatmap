@@ -98,7 +98,7 @@ fn shop(repo: &Path) -> String {
 }
 
 /// The archive `git archive` writes for HEAD, with `args`.
-fn archive(repo: &Path, file: &Path, args: &[&str]) {
+pub(crate) fn archive(repo: &Path, file: &Path, args: &[&str]) {
     let mut all = vec!["archive", "-o", file.to_str().unwrap()];
     all.extend(args);
     all.push("HEAD");
@@ -110,7 +110,7 @@ fn at(path: &Path, commit: &str) -> String {
 }
 
 /// A command that cannot start any process by name.
-fn isolated(args: &[&str]) -> Command {
+pub(crate) fn isolated(args: &[&str]) -> Command {
     let mut c = plain(args);
     c.env("PATH", "");
     c

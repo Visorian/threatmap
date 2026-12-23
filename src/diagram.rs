@@ -3,10 +3,11 @@
 use crate::checks::{self, Class, Zone, zone_of};
 use crate::conventions::glob;
 use crate::files::Files;
-use crate::flows::{Item, World, parse_db};
+use crate::flows::{Item, R, World, parse_db};
 use crate::graph::Cite;
 use crate::model::{self, Section, Selection};
 use crate::sources::{self, Load, Named, Source};
+use crate::topology::{self, Kind, Topology};
 use crate::util::{Args, Spec};
 use anyhow::{Context, Result, ensure};
 use std::collections::{BTreeMap, BTreeSet};
@@ -22,7 +23,7 @@ const SPEC: Spec = Spec {
     usage: "usage: threatmap diagram --repo [<name>=]<checkout> [--head HEAD] [--base <rev>]
                           [--threat-model <path>|--external-model <path>]
                           [--conventions <file>] [--checks <file>]
-                          [--from <selector>] [--to <selector>]
+                          [--from <selector>] [--to <selector>] [--topology <file>]
                           --out <directory|file.svg|file.html> [--canvas <canvas.js>]
   Group services and gateways by trust zone, with route citations, check findings and
   optional model sections on each connection. A model directory (default
@@ -31,6 +32,9 @@ const SPEC: Spec = Spec {
   .json model for both sides instead and does not compare its changes. --from and --to
   select only observed flows.
   --base adds a comparison against that revision.
+  --topology adds the elements and connections a threatmap.topology/v1 file declares to the
+  observed views of both revisions, and marks connections only the file or only the code has.
+  With --from or --to it marks the selected connections only.
   --out creates a new editable diagram-canvas directory. SVG and standalone HTML exports
   need Node 22+ and --canvas pointing at the diagram-canvas 1.8.0 release bundle.",
     options: &[
@@ -43,6 +47,7 @@ const SPEC: Spec = Spec {
         "checks",
         "from",
         "to",
+        "topology",
         "out",
         "canvas",
     ],
@@ -73,6 +78,7 @@ pub fn run(raw: &[String]) -> Result<()> {
     );
     let files = Files::git(checkout);
     let model = Selection::parse(&a)?;
+    let topology = a.opt("topology").map(Topology::load).transpose()?;
     let filtered = a.opt("from").is_some() || a.opt("to").is_some();
     let read = |rev: &str| -> Result<Revision> {
         let sha = files.resolve(rev)?;
@@ -99,7 +105,14 @@ pub fn run(raw: &[String]) -> Result<()> {
             .with_context(|| format!("{} at {rev}", model.path()))?
             .unwrap_or_default();
         Ok(Revision {
-            observed: build(&a, &World::new(repos), &checks, &model, &sections)?,
+            observed: build(
+                &a,
+                &World::new(repos),
+                &checks,
+                &model,
+                &sections,
+                topology.as_ref(),
+            )?,
             declared: if filtered {
                 BTreeMap::new()
             } else {
@@ -176,6 +189,8 @@ struct Diagram {
     unresolved: usize,
     mapped: bool,
     declared: bool,
+    /// Lay it out along its connections instead of in columns of groups.
+    flow: bool,
 }
 
 #[derive(Default)]
@@ -185,6 +200,10 @@ struct Connection {
     notes: BTreeSet<String>,
     policies: BTreeSet<Rc<str>>,
     unmapped: bool,
+    /// What a topology declares of connections without a matching call.
+    declared: BTreeSet<String>,
+    /// How the connection stands to the topology, when the two do not match.
+    marks: BTreeSet<&'static str>,
 }
 
 // A declared endpoint can describe a whole group. Keep its label intact rather
@@ -283,6 +302,7 @@ fn build(
     checks: &checks::Checks,
     selection: &Selection,
     model: &[Section],
+    topology: Option<&Topology>,
 ) -> Result<Diagram> {
     let repo = &w.repos[0];
     let zones = checks.zones_of(a.opt("checks").is_none().then_some(&repo.name));
@@ -490,6 +510,9 @@ fn build(
             }
         }
     }
+    if let Some(t) = topology {
+        d.topology(&zones, w, t, filtered.then_some(&selected));
+    }
     Ok(d)
 }
 
@@ -606,10 +629,102 @@ impl Diagram {
         id
     }
 
+    /// Adds the declared elements and connections, and marks what only one side has. With
+    /// `selected` links it marks the connections they are part of and adds nothing.
+    fn topology(
+        &mut self,
+        zones: &[&Zone],
+        w: &World,
+        t: &Topology,
+        selected: Option<&BTreeSet<(R, R)>>,
+    ) {
+        let found = topology::compare(t, w);
+        self.flow = selected.is_none();
+        self.notes
+            .push_str(&format!("- Declared topology · {}\n", found.summary()));
+        for (_, what) in &found.gaps {
+            self.notes.push_str(&format!(
+                "- Topology comparison incomplete · {}\n",
+                line(what)
+            ));
+        }
+        let ids: Vec<String> = t
+            .elements
+            .iter()
+            .enumerate()
+            .map(|(i, e)| match found.subject(i) {
+                Some((_, class, name)) if selected.is_none() => self.node(zones, *class, name),
+                Some((_, class, name)) => id(class.as_str(), name),
+                None => {
+                    let id = id("declared", &e.id);
+                    let kind = match e.kind {
+                        Kind::Service => "service",
+                        Kind::EntryPoint => "ui",
+                        Kind::DataStore => "db",
+                        Kind::ExternalSystem => "ext",
+                    };
+                    if selected.is_none() {
+                        self.groups
+                            .entry(None)
+                            .or_default()
+                            .insert(format!("{id}: {} [{kind}]", line(&e.id)));
+                    }
+                    id
+                }
+            })
+            .collect();
+        for (group, mark) in [
+            (&found.matched, None),
+            (&found.declared_only, Some("declared only")),
+            (&found.not_comparable, Some("not comparable")),
+        ] {
+            for r in group {
+                let Some(c) = r.connection else { continue };
+                let (from, to) = t.ends[c];
+                let pair = (ids[from].clone(), ids[to].clone());
+                if selected.is_some() && !self.edges.contains_key(&pair) {
+                    continue;
+                }
+                let label = t.connections[c].label();
+                let mut note = format!("Declared connection {}", t.connections[c].id);
+                if label != t.connections[c].id {
+                    note.push_str(&format!(" · {label}"));
+                }
+                let edge = self.edges.entry(pair).or_default();
+                if let Some(mark) = mark {
+                    edge.marks.insert(mark);
+                    note.push_str(&format!(" · {mark}"));
+                }
+                if let Some((_, why)) = &r.doubt {
+                    note.push_str(&format!(" · {why}"));
+                }
+                edge.declared.insert(label);
+                edge.notes.insert(note);
+            }
+        }
+        for r in &found.code_only {
+            let (Some(from), Some(to)) = (&r.from, &r.to) else {
+                continue;
+            };
+            if selected.is_some_and(|s| !r.calls.iter().any(|c| s.contains(c))) {
+                continue;
+            }
+            let pair = (id(from.1.as_str(), &from.2), id(to.1.as_str(), &to.2));
+            if let Some(edge) = self.edges.get_mut(&pair) {
+                edge.marks.insert("code only");
+                let requests: Vec<&str> = r.requests.iter().map(String::as_str).collect();
+                edge.notes
+                    .insert(format!("{} · code only", requests.join(", ")));
+            }
+        }
+    }
+
     fn write(&self, dir: &Path, name: &str, base: Option<&Self>) -> Result<()> {
         // Stack the overview's role groups to leave room for decision titles.
         // Individual decisions keep their flow layout.
-        let mut source = if self.declared && self.groups.keys().all(Option::is_none) {
+        // A topology's opposite connections need the room to keep both labels off the nodes.
+        let mut source = if self.flow || (self.declared && self.groups.keys().all(Option::is_none))
+        {
             String::new()
         } else {
             String::from("# layout: architecture\n")
@@ -637,13 +752,22 @@ impl Diagram {
             ));
         }
         for (pair @ (from, to), edge) in &self.edges {
-            let mut label = match edge.labels.first() {
-                Some(r) if edge.labels.len() == 1 => line(r),
+            let labels = if edge.labels.is_empty() {
+                &edge.declared
+            } else {
+                &edge.labels
+            };
+            let mut label = match labels.first() {
+                Some(r) if labels.len() == 1 => line(r),
                 _ if self.declared => format!("{} flows", edge.sites.len()),
+                _ if edge.labels.is_empty() => format!("{} connections", labels.len()),
                 _ => format!("{} routes", edge.labels.len()),
             };
             if edge.unmapped {
                 label.push_str(" · unmapped");
+            }
+            for mark in &edge.marks {
+                label.push_str(&format!(" · {mark}"));
             }
             // Canvas compares labels, not notes. Show policy edits and equal-count route
             // replacements while ignoring movements of a citation within its file.

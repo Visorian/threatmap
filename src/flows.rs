@@ -15,6 +15,7 @@ use crate::report::document;
 #[cfg(feature = "full")]
 use crate::snapshot::Workspace;
 use crate::sources;
+use crate::topology::{self, Topology};
 use crate::util::{Args, Spec, fnv1a};
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
@@ -47,7 +48,8 @@ fn path_convention() -> String {
 
 const USAGE: &str = concat!(
     "usage: threatmap flows <repositories> [--from <selector>] [--to <selector>] [--json]
-       threatmap flows <repositories> --check [--checks <file>] [--baseline <report.json>] [--json]
+       threatmap flows <repositories> --check [--checks <file>] [--baseline <report.json>]
+                       [--topology <file>] [--json]
   Repositories, each given once and as often as needed, in any mix:
     --db [<name>=]<workspace>          the graph an index workspace's current snapshot stores
     --repo [<name>=]<checkout>[@<rev>] the graph of a revision (HEAD by default), built from its
@@ -97,6 +99,10 @@ const USAGE: &str = concat!(
   entry leaves its findings active even with a baseline. --baseline
   takes an earlier `--check --json` report and lists the findings it holds apart from the new
   ones.
+  --topology compares the services, entry points, data stores, external systems and connections
+  a threatmap.topology/v1 file declares with the calls and gateway exposures in the graphs, and
+  lists each as matched, declared only, code only or not comparable with the reason. The groups
+  change no finding and no exit status.
   Exit status with --check: 1 when an active required finding is a violation or an unproven
   rule finding, or an accept entry holds no finding or another number than its count; 0
   otherwise; 2 on any error.
@@ -119,6 +125,7 @@ const SPEC: Spec = Spec {
         "to",
         "baseline",
         "checks",
+        "topology",
     ],
     switches: &["check", "json", "strip-root"],
     positional: 0,
@@ -960,7 +967,7 @@ impl World {
         })
     }
 
-    fn cite_text(&self, r: usize, c: &Cite) -> String {
+    pub fn cite_text(&self, r: usize, c: &Cite) -> String {
         format!(
             "{}:{}:{}-{}@{}",
             self.repos[r].name, c.file, c.start, c.end, self.repos[r].revision
@@ -2029,6 +2036,10 @@ pub fn run(raw: &[String]) -> Result<ExitCode> {
     if !check && a.opt("checks").is_some() {
         bail!("--checks goes with --check");
     }
+    if !check && a.opt("topology").is_some() {
+        bail!("--topology goes with --check");
+    }
+    let topology = a.opt("topology").map(Topology::load).transpose()?;
     let baseline = a.opt("baseline").map(read_baseline).transpose()?;
     let named = sources::parse(&a)?;
     if let Some((_, names)) = &baseline
@@ -2060,10 +2071,16 @@ pub fn run(raw: &[String]) -> Result<ExitCode> {
             report.baseline(ids);
         }
         fails = report.failing() > 0 || !report.unheld.is_empty();
+        let topology = topology.as_ref().map(|t| topology::compare(t, &w));
         if a.switch("json") {
-            serde_json::to_string_pretty(&w.report_json(&report, baseline.is_some()))? + "\n"
+            let mut doc = w.report_json(&report, baseline.is_some());
+            if let Some(t) = &topology {
+                doc["topology"] = t.json(&w);
+            }
+            serde_json::to_string_pretty(&doc)? + "\n"
         } else {
-            w.report_text(&report, baseline.as_ref())
+            let compared = topology.map_or_else(String::new, |t| t.text(&w));
+            w.report_text(&report, baseline.as_ref()) + &compared
         }
     } else {
         let from = from.map(|s| w.select(s)).transpose()?;

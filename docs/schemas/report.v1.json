@@ -77,6 +77,15 @@
         "external_model": {
           "description": "Present with --external-model.",
           "$ref": "common.v1.json#/$defs/external_model"
+        },
+        "topology": {
+          "description": "Present with --topology. checks.topology holds the comparison.",
+          "type": "object",
+          "required": ["source", "sha256"],
+          "properties": {
+            "source": { "type": "string" },
+            "sha256": { "$ref": "common.v1.json#/$defs/sha256" }
+          }
         }
       }
     },
