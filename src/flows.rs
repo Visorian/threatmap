@@ -8,6 +8,7 @@
 //! with the same path below their contract directory and the same blob id.
 
 use crate::checks::{self, Checks, Enforce, State, Status, Zone, zone_of};
+use crate::files::RevisionSource;
 use crate::graph::router::Router;
 use crate::graph::{Cite, Graph, Node, is_catch_all, pieces, radix_route, reach, routers};
 use crate::report::document;
@@ -51,11 +52,16 @@ const USAGE: &str = concat!(
     --db [<name>=]<workspace>          the graph an index workspace's current snapshot stores
     --repo [<name>=]<checkout>[@<rev>] the graph of a revision (HEAD by default), built from its
                                        Git blobs; needs no index, key or network
+    --archive [<name>=]<file>@<commit> the graph of a tar file, plain or gzipped, read without
+                                       Git; <commit> is the full SHA. --strip-root drops the
+                                       one leading directory of every --archive
+    --tree [<name>=]<directory>@<commit>
+                                       the graph of every file below a directory but `.git`
     --graph [<name>=]<file>            a graph file `threatmap graph --out` wrote
-    --conventions [<name>=]<file>      conventions for the --repo of that name in place of the
+    --conventions [<name>=]<file>      conventions for the source of that name in place of the
                                        .threatmap.toml its revision carries
   A name defaults to the `name` the conventions give, the name a snapshot or graph file
-  records, or else the checkout's directory name. The same revision gives the same output
+  records, or else the directory's or archive's file name. The same revision gives the same output
   whichever way its graph is read.
   Interface flows: service invocations and HTTP calls, the routes that serve them, operations, Go
   operation tables, contracts and the routes gateways expose, joined across repositories by
@@ -85,8 +91,8 @@ const USAGE: &str = concat!(
   an id that stays the same when lines move or unrelated code changes, a status (violation, or
   unproven when an unresolved site may cause it), an enforcement (required or advisory) and a
   state (active, accepted by an [[accept]] entry, or baselined). An entry with `evidence` holds
-  its findings only while the digests it records match the revision's, which only --repo
-  sources have (`threatmap evidence --help`). Otherwise they stay active even with a baseline.
+  its findings only while the digests it records match the revision's, which only
+  sources with files have (`threatmap evidence --help`). Otherwise they stay active even with a baseline.
   Entries can name an `owner` and an optional `expires` date (\"YYYY-MM-DD\"). From that day in UTC, an expired
   entry leaves its findings active even with a baseline. --baseline
   takes an earlier `--check --json` report and lists the findings it holds apart from the new
@@ -105,6 +111,8 @@ const SPEC: Spec = Spec {
     options: &[
         "db",
         "repo",
+        "archive",
+        "tree",
         "graph",
         "conventions",
         "from",
@@ -112,7 +120,7 @@ const SPEC: Spec = Spec {
         "baseline",
         "checks",
     ],
-    switches: &["check", "json"],
+    switches: &["check", "json", "strip-root"],
     positional: 0,
 };
 
@@ -121,6 +129,7 @@ const SPEC: Spec = Spec {
 pub struct Repo {
     pub name: String,
     pub revision: String,
+    pub revision_source: RevisionSource,
     pub g: Graph,
     /// Where the conventions of the graph were read, and the file's blob id.
     pub conventions: Option<(String, String)>,
@@ -246,6 +255,7 @@ fn load_one(name: &str, dir: &Path, own_checks: bool) -> Result<Repo> {
     Ok(Repo {
         name: name.to_string(),
         revision: snap.meta.revision.clone(),
+        revision_source: RevisionSource::Git,
         g: snap.graph()?,
         conventions: snapshot_conventions(&snap.meta),
         graph_sha256: None,
@@ -1009,7 +1019,7 @@ impl World {
             self.repos
                 .iter()
                 .map(|r| json!({
-                    "name": r.name, "revision": r.revision, "coverage": r.g.coverage,
+                    "name": r.name, "revision": r.revision, "revision_source": r.revision_source, "coverage": r.g.coverage,
                     "nodes": r.g.nodes.len(), "edges": r.g.edges.len(), "unresolved": r.g.unresolved.len(),
                 }))
                 .collect(),
@@ -1037,7 +1047,12 @@ impl World {
     pub fn flows_text(&self, links: &[(usize, &Link)]) -> String {
         let mut out = String::new();
         for r in &self.repos {
-            out.push_str(&format!("{} {}\n", r.name, r.revision));
+            out.push_str(&format!(
+                "{} {}{}\n",
+                r.name,
+                r.revision,
+                r.revision_source.note()
+            ));
         }
         out.push_str(&format!("{} links\n", links.len()));
         for (depth, l) in links {
@@ -1648,7 +1663,12 @@ impl World {
     pub fn report_text(&self, report: &Report, baseline: Option<&BTreeSet<String>>) -> String {
         let mut out = String::new();
         for r in &self.repos {
-            out.push_str(&format!("{} {}\n", r.name, r.revision));
+            out.push_str(&format!(
+                "{} {}{}\n",
+                r.name,
+                r.revision,
+                r.revision_source.note()
+            ));
         }
         out.push_str(&format!("{}\n", path_convention()));
         out.push_str(&format!(

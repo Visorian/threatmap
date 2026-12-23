@@ -6,12 +6,14 @@ When the extraction rules cannot resolve a call site to a single callee, Threatm
 
 ## Graph sources and repository naming
 
-`threatmap flows` joins graphs across repositories by operation name, path template, and contract Git blob ID. You can mix three graph sources in one command, and Threatmap produces the same output for a revision regardless of which source supplies it.
+`threatmap flows` joins graphs across repositories by operation name, path template, and contract Git blob ID. You can mix graph sources in one command, and Threatmap produces the same output for a revision regardless of which source supplies it.
 
 | Option | Source |
 | --- | --- |
 | `--db [<name>=]<workspace>` | Graph stored in the workspace's current snapshot |
 | `--repo [<name>=]<checkout>[@<rev>]` | Graph built in memory from the revision's Git blobs (`HEAD` by default), using its `.threatmap.toml` or `--conventions [<name>=]<file>` |
+| `--archive [<name>=]<file>@<commit>` | Graph built in memory from a tar file, plain or gzipped |
+| `--tree [<name>=]<directory>@<commit>` | Graph built in memory from the files below a directory |
 | `--graph [<name>=]<file>` | Portable graph file written by `threatmap graph --out` |
 
 Repository names resolve in this order:
@@ -19,13 +21,41 @@ Repository names resolve in this order:
 1. An explicit `<name>=` prefix on the CLI flag.
 2. The `name` field in the repository's conventions file.
 3. The name recorded in the snapshot or graph file.
-4. The checkout's directory name.
+4. The checkout's directory name, or the file name of the `--archive` or `--tree`.
+
+### Source archives and directories
+
+`--archive` and `--tree` read a revision without Git. They start no process, open no connection and write no source to disk. `graph`, `flows`, `evidence`, `model` and `report` accept them. `report --base` needs a checkout, because an archive holds one commit.
+
+```nu
+threatmap flows --archive shop=shop.tar.gz@4f1c0b9e2d7a83f56c1e09b3d7f25a3f9a0c5d7e --strip-root --check
+threatmap report --tree shop=./export@4f1c0b9e2d7a83f56c1e09b3d7f25a3f9a0c5d7e
+```
+
+Give the full 40-character commit SHA. `git archive` writes the commit ID into the header of a tar file, and Threatmap refuses the archive if the two differ. JSON output names what vouches for the commit in `revision_source`:
+
+| Value | Meaning |
+| --- | --- |
+| `git` | A checkout. |
+| `archive` | The archive carries the same commit ID. |
+| `caller` | Only the command line names the commit. Text output says so too. |
+
+Threatmap computes the Git blob IDs from the contents, so citations, contract pairs and evidence digests match those of a checkout with the same files.
+
+- `--strip-root` drops the directory that holds everything else in the archive. Archives downloaded from a hosting service usually have one. The option applies to every `--archive` in the command.
+- `--tree` reads every file except those under `.git`. It does not apply ignore rules, so remove build output first.
+- Symbolic links are never followed. A link at a path the graph would read counts as [skipped](#input-coverage), as in a checkout.
+- Threatmap refuses absolute paths, `..` segments, duplicate paths, hard links, devices and other special files. It also refuses a damaged or truncated archive. It exits `2` and names the cause.
+- An archive or directory can hold 250,000 entries and 1 GiB. For an archive, the size is that of the uncompressed tar file.
+- Threatmap reads an archive once. While it runs, it keeps files of up to 450,000 bytes in memory, and JSON, YAML, TOML and script files of any size. A directory's files are read again when needed, and the command fails if they changed.
+
+Threatmap cannot tell when an archive lacks a file. `git archive` leaves out paths marked `export-ignore`, and it changes files marked `export-subst`, which gives them other blob IDs. A directory whose files went through line ending conversion or Git LFS also has other blob IDs than the commit. Compare `coverage.tracked` with the checkout's when this matters.
 
 ## Portable graph files
 
 `threatmap graph --repo <checkout>[@<rev>] --out <file>` writes a portable JSON Lines graph file beside the target path and renames it into place atomically.
 
-The first line is a header (`"type": "graph"`) containing the format version, the [tool](report.md#json-documents) that wrote it, repository name, full 40-character commit SHA, conventions blob ID, extraction rules identifier, input coverage, and line counts for `nodes`, `edges`, and `unresolved`. The remaining lines hold the node, edge, and unresolved records that `threatmap graph` prints to stdout.
+The first line is a header (`"type": "graph"`) containing the format version, the [tool](report.md#json-documents) that wrote it, repository name, full 40-character commit SHA with its [`revision_source`](#source-archives-and-directories), conventions blob ID, extraction rules identifier, input coverage, and line counts for `nodes`, `edges`, and `unresolved`. The remaining lines hold the node, edge, and unresolved records that `threatmap graph` prints to stdout.
 
 `flows` and `diff` reject truncated files, other format versions, and graphs built with different extraction rules. `threatmap graph --format-id` prints `<format>-<rules hash>`, which stays identical across releases that do not change the graph format or extraction rules.
 

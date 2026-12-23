@@ -32,6 +32,7 @@
               "name": { "type": "string" },
               "at": { "$ref": "common.v1.json#/$defs/side" },
               "revision": { "$ref": "common.v1.json#/$defs/revision" },
+              "revision_source": { "$ref": "common.v1.json#/$defs/revision_source" },
               "conventions": {
                 "description": "The conventions file and its Git blob ID, or null without one.",
                 "type": ["object", "null"],
@@ -60,7 +61,7 @@
           }
         },
         "threat_model": {
-          "description": "Null when the run has no checkout to read a model from, or an external model.",
+          "description": "Null when the run has no files to read a model from, or an external model.",
           "type": ["object", "null"],
           "required": ["path", "repo", "revision", "object"],
           "properties": {

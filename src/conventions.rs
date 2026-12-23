@@ -11,10 +11,10 @@
 //! table a reference pattern with one `{name}` capture and `*` for any text. There is no other
 //! pattern language. `docs/conventions.md` documents the schema.
 
+use crate::files::{Files, blob_id};
 use anyhow::{Context, Result, bail};
 use serde::Deserialize;
 use std::path::Path;
-use std::process::Command;
 
 /// The conventions file a revision carries at its root.
 pub const FILE: &str = ".threatmap.toml";
@@ -611,7 +611,7 @@ pub fn described(record: &str) -> Option<(String, String)> {
 pub fn load_file(f: &str) -> Result<Loaded> {
     let text = std::fs::read_to_string(f).with_context(|| format!("read conventions file {f}"))?;
     let conv = parse(&text, f)?;
-    let blob = git_out(None, &["hash-object", "--", f])?;
+    let blob = blob_id(text.as_bytes());
     let cite = Path::new(f)
         .canonicalize()
         .map_or_else(|_| f.to_string(), |p| p.display().to_string());
@@ -621,41 +621,23 @@ pub fn load_file(f: &str) -> Result<Loaded> {
     })
 }
 
-/// The blob id and text of the file at `path` in the revision `sha` of `repo`, or none when the
+/// The blob id and text of the file at `path` in the revision `sha` of `files`, or none when the
 /// revision has no such file.
-pub fn blob_at(repo: &str, sha: &str, path: &str) -> Result<Option<(String, String)>> {
-    let out = Command::new("git")
-        .arg("-C")
-        .arg(repo)
-        .args(["rev-parse", "--verify", "--quiet", &format!("{sha}:{path}")])
-        .output()
-        .context("run git")?;
-    if !out.status.success() {
+pub fn blob_at(files: &Files, sha: &str, path: &str) -> Result<Option<(String, String)>> {
+    let Some(blob) = files.object(sha, path)? else {
         return Ok(None);
-    }
-    let blob = String::from_utf8(out.stdout)?.trim().to_string();
-    let bytes = Command::new("git")
-        .arg("-C")
-        .arg(repo)
-        .args(["cat-file", "blob", &blob])
-        .output()
-        .context("run git")?;
-    if !bytes.status.success() {
-        bail!(
-            "git cat-file blob {blob}: {}",
-            String::from_utf8_lossy(&bytes.stderr).trim()
-        );
-    }
-    let text = String::from_utf8(bytes.stdout).with_context(|| format!("{path} at {sha}"))?;
+    };
+    let bytes = files.read(&[&blob])?.remove(0);
+    let text = String::from_utf8(bytes).with_context(|| format!("{path} at {sha}"))?;
     Ok(Some((blob, text)))
 }
 
-/// The conventions `file` gives, else those the revision `sha` of `repo` carries, else none.
-pub fn load(repo: &str, sha: &str, file: Option<&str>) -> Result<Loaded> {
+/// The conventions `file` gives, else those the revision `sha` of `files` carries, else none.
+pub fn load(files: &Files, sha: &str, file: Option<&str>) -> Result<Loaded> {
     if let Some(f) = file {
         return load_file(f);
     }
-    from_blob(blob_at(repo, sha, FILE)?, sha)
+    from_blob(blob_at(files, sha, FILE)?, sha)
 }
 
 /// The conventions of the file `found` at revision `sha`, as [`blob_at`] reads it.
@@ -669,21 +651,6 @@ pub fn from_blob(found: Option<(String, String)>, sha: &str) -> Result<Loaded> {
         conv,
         source: Some((cite, blob)),
     })
-}
-
-fn git_out(repo: Option<&str>, args: &[&str]) -> Result<String> {
-    let mut c = Command::new("git");
-    if let Some(r) = repo {
-        c.arg("-C").arg(r);
-    }
-    let out = c.args(args).output().context("run git")?;
-    if !out.status.success() {
-        bail!(
-            "git {args:?}: {}",
-            String::from_utf8_lossy(&out.stderr).trim()
-        );
-    }
-    Ok(String::from_utf8(out.stdout)?.trim().to_string())
 }
 
 /// Whether some path ending in `ext` (`.json`) can match `pattern`: its last segment is `**`, or

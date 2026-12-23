@@ -6,6 +6,10 @@
     "count": { "type": "integer", "minimum": 0 },
     "strings": { "type": "array", "items": { "type": "string" } },
     "revision": { "type": "string", "pattern": "^([0-9a-f]{40}|[0-9a-f]{64})$" },
+    "revision_source": {
+      "description": "git: read from a checkout. archive: the archive carries the commit ID that git archive wrote. caller: only the caller names the commit.",
+      "enum": ["git", "archive", "caller"]
+    },
     "sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
     "date": { "type": "string", "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$" },
     "side": { "description": "The side of a comparison. A run over one revision is head.", "enum": ["base", "head"] },
@@ -54,6 +58,7 @@
       "properties": {
         "name": { "type": "string" },
         "revision": { "$ref": "#/$defs/revision" },
+        "revision_source": { "$ref": "#/$defs/revision_source" },
         "coverage": {
           "type": "object",
           "required": ["tracked", "selected", "read", "skipped"],

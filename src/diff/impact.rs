@@ -2,9 +2,9 @@
 //! caller supplies.
 //! An affected section calls for review. Strict mode enforces that review in CI.
 use super::{Diff, Group};
-use crate::checkout::git_bytes;
 use crate::checks::Checks;
 use crate::conventions::glob;
+use crate::files::{Files, git_bytes};
 use crate::model::{self, Origin, Section, Selection};
 use crate::util::{Args, Spec};
 use anyhow::{Context, Result, ensure};
@@ -196,9 +196,9 @@ impl Report {
 
 // Compare the PR's document edits independently of the trusted target mappings.
 // Inserting prose in one section can move all later headings without editing them.
-fn edited_sections(repo: &str, path: &str, base: &str, head: &str) -> Result<BTreeSet<String>> {
+fn edited_sections(files: &Files, path: &str, base: &str, head: &str) -> Result<BTreeSet<String>> {
     let read = |rev: &str| -> Result<BTreeMap<String, String>> {
-        let Some(sections) = model::at(repo, rev, path)? else {
+        let Some(sections) = model::at(files, rev, path)? else {
             return Ok(BTreeMap::new());
         };
         Ok(sections
@@ -244,6 +244,7 @@ pub(super) fn report(
     let external = model.origin();
     let merge_base = &d.base.repos[0].revision;
     let head = &d.head.repos[0].revision;
+    let files = Files::git(repo);
     // A rename affects both paths, including moves out of a mapped directory.
     let bytes = git_bytes(
         repo,
@@ -282,7 +283,7 @@ pub(super) fn report(
         evidence.push(format!(
             "The PR changes {path}. Review it against the target model."
         ));
-        edited_sections(repo, path, merge_base, head).unwrap_or_else(|e| {
+        edited_sections(&files, path, merge_base, head).unwrap_or_else(|e| {
             evidence.push(format!("Could not compare model sections ({e})."));
             BTreeSet::new()
         })
@@ -290,7 +291,7 @@ pub(super) fn report(
         BTreeSet::new()
     };
     let mapped = model
-        .sections(repo, target)
+        .sections(&files, target)
         .and_then(|model| model.context("model absent on the target"));
     let unknown = mapped.is_err();
     let mut sections = mapped.unwrap_or_else(|e| {

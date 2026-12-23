@@ -539,7 +539,7 @@ fn check_exits_zero_without_findings_one_with_and_two_on_any_error() {
     for (args, says) in [
         (
             vec!["flows", "--check"],
-            "give at least one --db, --repo or --graph",
+            "give at least one --db, --repo, --archive, --tree or --graph",
         ),
         (vec!["flows", "--repo", &missing, "--check"], "git"),
         (

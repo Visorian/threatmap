@@ -32,6 +32,8 @@ mod diff_checks;
 mod egress;
 #[path = "cli/evidence.rs"]
 mod evidence;
+#[path = "cli/export.rs"]
+mod export;
 #[path = "cli/gateways.rs"]
 mod gateways;
 #[path = "cli/graph.rs"]
