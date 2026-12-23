@@ -1843,8 +1843,8 @@ fn a_proven_caller_stays_shaped_when_another_function_gets_a_value_holder() {
 }
 
 #[test]
-fn a_syntax_error_away_from_the_function_keeps_a_barrel_and_its_importers_proven() {
-    let tmp = TempDir::new("evidence-barrel-error");
+fn a_types_reexport_keeps_a_barrel_and_its_importers_proven() {
+    let tmp = TempDir::new("evidence-barrel-types");
     let (repo, base, _, checks) = pinned(&tmp, &[CALLERS]);
     let rev = change(
         &repo,
@@ -2082,4 +2082,127 @@ fn a_module_passing_on_a_member_of_an_uncertain_load_pins_its_importers() {
         missed.is_empty(),
         "these left the entry holding: {missed:?}"
     );
+}
+
+#[test]
+fn a_component_holding_each_typescript_form_is_proven() {
+    let tmp = TempDir::new("evidence-syntax");
+    let mut files: Vec<(String, String)> = super::syntax::FORMS
+        .iter()
+        .map(|(name, form)| (*name, format!("{form}\n")))
+        // A tag is called with its template, type arguments or not.
+        .chain([("tag", "send<Row>`vault`\n".to_string())])
+        .map(|(name, form)| {
+            (
+                format!("services/plaza/components/{name}.tsx"),
+                format!("{IMPORT}\n{form}export const Panel = () => <a onClick={{() => send('vault', '/secret')}} />\n"),
+            )
+        })
+        .collect();
+    files.sort_unstable();
+    let extra: Vec<(&str, &str)> = files.iter().map(|(f, c)| (&**f, &**c)).collect();
+    let (repo, base, _, checks) = pinned_on(&tmp, &[CALLERS], &extra);
+    let (_, out) = evidence(&format!("{}@{base}", p(&repo)), &checks, &[]);
+    let components: Vec<&str> = out.lines().filter(|l| l.contains(".tsx")).collect();
+    let proven: Vec<String> = files
+        .iter()
+        .map(|(file, _)| {
+            let calls = if file.ends_with("/tag.tsx") {
+                "2 references at lines 2, 3"
+            } else {
+                "1 reference at line 3"
+            };
+            format!("#   {file} shape: {calls}")
+        })
+        .collect();
+    assert_eq!(components, proven, "{out}");
+    let tag = "services/plaza/components/tag.tsx";
+    let plain = files
+        .iter()
+        .find(|(f, _)| f == tag)
+        .unwrap()
+        .1
+        .replace("<Row>", "");
+    let rev = change(&repo, &base, &[(tag, &plain)]);
+    holds(&repo, &rev, &checks);
+}
+
+#[test]
+fn a_caller_with_a_syntax_error_is_pinned_and_a_comment_refers_to_nothing() {
+    const PANEL: &str = "services/plaza/components/Panel.tsx";
+    const LOADER: &str = "services/plaza/components/Loader.tsx";
+    let tmp = TempDir::new("evidence-broken");
+    let panel = |rest: &str| {
+        format!(
+            "{IMPORT}\nexport const go = () => send('vault', '/secret')\nexport const x = (; {rest}\n"
+        )
+    };
+    // It may load any module, so a mention of the function in its code would count.
+    let loader = |note: &str| {
+        format!(
+            "export const load = (x: string) => import(x)\n// {note}\nexport const note = <b>{{/* {note} */}}</b>\n"
+        )
+    };
+    let (repo, base, id, checks) = pinned_on(
+        &tmp,
+        &[CALLERS],
+        &[(PANEL, &panel("")), (LOADER, &loader("send it"))],
+    );
+    let (_, out) = evidence(&format!("{}@{base}", p(&repo)), &checks, &[]);
+    assert!(
+        out.contains(&format!("#   {PANEL} pinned by blob: unparsed file\n")),
+        "{out}"
+    );
+    assert!(!out.contains(LOADER), "{out}");
+    let rev = change(&repo, &base, &[(LOADER, &loader("send them"))]);
+    holds(&repo, &rev, &checks);
+    let rev = change(&repo, &base, &[(PANEL, &panel("send('vault', '/other')"))]);
+    let why = lapsed(&repo, &rev, &checks, &id);
+    assert!(
+        why.contains(&format!("evidence `{CALLERS}` changed")),
+        "{why}"
+    );
+}
+
+#[test]
+fn a_tagged_template_counts_as_written_and_any_other_by_its_value() {
+    const PANEL: &str = "services/plaza/components/Panel.tsx";
+    let tmp = TempDir::new("evidence-tagged");
+    let (repo, base, _, checks) = pinned(&tmp, &[CALLERS]);
+    let digest = |call: &str| {
+        let source = format!("{IMPORT}\nexport const go = (x, y) => {call}\n");
+        let rev = change(&repo, &base, &[(PANEL, &source)]);
+        let (_, out) = evidence(&format!("{}@{rev}", p(&repo)), &checks, &[]);
+        assert!(
+            out.contains(&format!("#   {PANEL} shape: 1 reference at line 2\n")),
+            "{call}: {out}"
+        );
+        let line = out.lines().find(|l| l.starts_with("evidence = "));
+        line.unwrap().to_string()
+    };
+    for (a, b) in [
+        (r"send(String.raw`\x{ff}`)", r"send(String.raw`\\x{ff}`)"),
+        (
+            r"send(String.raw`\x{ff}${x}`)",
+            r"send(String.raw`\\x{ff}${x}`)",
+        ),
+        (r"send(String.raw`a`)", r"send(String.raw`\x61`)"),
+        (r"send<Row>`\x{ff}`", r"send<Row>`\\x{ff}`"),
+        (r"send<Row>`${x}\x{ff}`", r"send<Row>`${x}\\x{ff}`"),
+        (r"send`a${x}`", r"send`a${y}`"),
+    ] {
+        assert_ne!(digest(a), digest(b), "{a} and {b}");
+    }
+    for (a, b) in [
+        (r"send<Row>`\x61${x}`", r"send`\x61${ (x) }`"),
+        (
+            r"send(String.raw<Row>`\x{ff}`)",
+            r"send(String.raw`\x{ff}`)",
+        ),
+        (r"send`${`\x61`}`", r"send`${'a'}`"),
+        (r"send(`\x61`)", "send('a')"),
+        (r"send(`\x61${x}`)", "send(`a${x}`)"),
+    ] {
+        assert_eq!(digest(a), digest(b), "{a} and {b}");
+    }
 }

@@ -25,17 +25,17 @@
 
 use super::config::{Mapped, Package, Packages};
 use super::router::{Piece, Router, nitro_handlers};
+use super::syntax::{self, F, Node as TsNode, Tree};
 use super::{
-    Candidates, Cite, Graph, METHODS, Node, Seg, SourceFile, TsConfigs, all_of, is_test,
-    line_count, render, render_pieces,
+    Candidates, Cite, Graph, METHODS, Node, Seg, SourceFile, TsConfigs, is_test, line_count,
+    render, render_pieces,
 };
 use crate::conventions::{Conventions, Preset};
 use std::cell::{OnceCell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt::Write as _;
 use std::rc::Rc;
-use std::sync::{LazyLock, OnceLock};
-use tree_sitter::{Node as TsNode, Parser, Tree};
+use std::sync::OnceLock;
 
 mod callers;
 
@@ -61,156 +61,45 @@ const INDEXED: &[&str] = &[
     "augmented_assignment_expression",
 ];
 
-/// Fields of the TypeScript grammar the rules read.
-#[derive(Clone, Copy)]
-enum F {
-    Alias,
-    Alternative,
-    Arguments,
-    Body,
-    Condition,
-    Consequence,
-    Declaration,
-    Function,
-    Index,
-    Initializer,
-    Key,
-    Left,
-    Name,
-    Object,
-    Operator,
-    Parameter,
-    Parameters,
-    Pattern,
-    Property,
-    Right,
-    Source,
-    Value,
-}
-
-/// The names of the fields of `F`, in its order.
-const FIELD_NAMES: [&str; 22] = [
-    "alias",
-    "alternative",
-    "arguments",
-    "body",
-    "condition",
-    "consequence",
-    "declaration",
-    "function",
-    "index",
-    "initializer",
-    "key",
-    "left",
-    "name",
-    "object",
-    "operator",
-    "parameter",
-    "parameters",
-    "pattern",
-    "property",
-    "right",
-    "source",
-    "value",
-];
-
-/// The ids of the fields of `F` in a grammar, looked up once rather than by name at each access,
-/// with the grammar's field count, which tells the grammars apart.
-struct FieldIds {
-    count: usize,
-    ids: [u16; 22],
-}
-
-impl FieldIds {
-    fn of(lang: tree_sitter::Language) -> Self {
-        Self {
-            count: lang.field_count(),
-            ids: FIELD_NAMES.map(|n| lang.field_id_for_name(n).map_or(0, |id| id.get())),
-        }
-    }
-}
-
-/// The field ids of the TypeScript grammar, which parses the modules of the graph.
-static FIELD_IDS: LazyLock<FieldIds> =
-    LazyLock::new(|| FieldIds::of(tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into()));
-
-/// The field ids of the TSX grammar, which parses `.tsx` and `.jsx` files for evidence alone:
-/// it numbers its fields apart from the TypeScript grammar.
-static TSX_FIELD_IDS: LazyLock<FieldIds> =
-    LazyLock::new(|| FieldIds::of(tree_sitter_typescript::LANGUAGE_TSX.into()));
-
-/// A node's child in a field of `F`.
-trait Field<'t> {
-    fn field(&self, f: F) -> Option<TsNode<'t>>;
-}
-
-impl<'t> Field<'t> for TsNode<'t> {
-    fn field(&self, f: F) -> Option<TsNode<'t>> {
-        let ids = if self.language().field_count() == FIELD_IDS.count {
-            &FIELD_IDS.ids
-        } else {
-            &TSX_FIELD_IDS.ids
-        };
-        self.child_by_field_id(ids[f as usize])
-    }
-}
-
 pub struct Module<'a> {
     pub path: String,
     /// The file's blob id and text, borrowed from the files the graph reads.
     pub blob: &'a str,
     pub src: &'a str,
-    /// Whether the TSX grammar parses it, else the TypeScript grammar.
-    tsx: bool,
+    /// Whether it may hold JSX.
+    jsx: bool,
     /// Borrow the file's tree across revisions. Bindings and calls are reindexed
     /// each time since packages, imports and conventions can change independently.
     tree: &'a OnceLock<Tree>,
 }
 
 impl<'a> Module<'a> {
-    fn new(f: &'a SourceFile, tsx: bool) -> Self {
+    fn new(f: &'a SourceFile, jsx: bool) -> Self {
         Module {
             path: f.path.clone(),
             blob: &f.blob,
             src: &f.text,
-            tsx,
-            tree: &f.tree,
+            jsx,
+            tree: &f.syntax,
         }
     }
 
     /// Its syntax tree, parsed on first use.
     fn tree(&self) -> &Tree {
-        self.tree.get_or_init(|| Parsers::default().parse(self))
+        self.tree.get_or_init(|| self.parse())
+    }
+
+    /// A new syntax tree of it.
+    fn parse(&self) -> Tree {
+        syntax::parse(self.src, self.jsx)
     }
 }
 
-/// A parser for each grammar, made when a module first needs it.
-#[derive(Default)]
-struct Parsers {
-    ts: Option<Parser>,
-    tsx: Option<Parser>,
-}
-
-impl Parsers {
-    /// A new syntax tree of `module`.
-    fn parse(&mut self, module: &Module) -> Tree {
-        let (parser, lang) = if module.tsx {
-            (&mut self.tsx, tree_sitter_typescript::LANGUAGE_TSX)
-        } else {
-            (&mut self.ts, tree_sitter_typescript::LANGUAGE_TYPESCRIPT)
-        };
-        let parser = parser.get_or_insert_with(|| super::parser(&lang.into()));
-        super::parse_with(parser, module.src)
-    }
-}
-
-/// A call of a module, by its byte range, which finds its node again in any tree of the
-/// module (see [`Ctx::call_at`]).
+/// A call of a module, by its id in the module's tree.
 #[derive(Clone, Copy)]
 struct CallRef {
     m: usize,
-    start: usize,
-    end: usize,
+    call: usize,
 }
 
 /// A node of a module.
@@ -224,20 +113,13 @@ struct At<'m> {
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, PartialOrd, Ord)]
 struct ParamRef {
     m: usize,
+    /// The function's id in the module's tree.
     func: usize,
-    /// The function's byte range, which finds its node without walking the tree.
-    start: usize,
-    end: usize,
 }
 
 impl ParamRef {
     fn of(m: usize, f: TsNode) -> Self {
-        ParamRef {
-            m,
-            func: f.id(),
-            start: f.start_byte(),
-            end: f.end_byte(),
-        }
+        ParamRef { m, func: f.id() }
     }
 }
 
@@ -312,10 +194,6 @@ impl<'m> Env<'m> {
     }
 }
 
-fn lines(n: TsNode) -> (usize, usize) {
-    (n.start_position().row + 1, n.end_position().row + 1)
-}
-
 fn enclosing_function(n: TsNode) -> Option<TsNode> {
     let mut cur = n.parent();
     while let Some(p) = cur {
@@ -341,8 +219,7 @@ fn is_function(kind: &str) -> bool {
 
 /// Named children of `n`.
 fn kids<'t>(n: TsNode<'t>) -> Vec<TsNode<'t>> {
-    let mut c = n.walk();
-    n.named_children(&mut c).collect()
+    n.named_children().collect()
 }
 
 fn unquote(s: &str) -> String {
@@ -505,8 +382,7 @@ pub fn modules<'a>(files: &[&'a SourceFile]) -> Vec<Module<'a>> {
 }
 
 /// The modules of `files`, which `callers:` evidence reads beside the graph's modules (see
-/// [`super::evidence_parses`]): `.tsx` and `.jsx` parsed with the TSX grammar, the others with
-/// the TypeScript grammar.
+/// [`super::evidence_parses`]), `.tsx` and `.jsx` with JSX.
 pub fn evidence_modules(files: &[SourceFile]) -> Vec<Module<'_>> {
     files
         .iter()
@@ -532,8 +408,6 @@ fn index_module<'m>(
     root: TsNode,
     calls: bool,
 ) -> Indexed<'m> {
-    let mut found = Vec::new();
-    all_of(root, if calls { INDEXED } else { ASSIGNMENTS }, &mut found);
     let mut out = Indexed {
         has_calls: false,
         assigned: HashSet::new(),
@@ -541,7 +415,7 @@ fn index_module<'m>(
         auto: Vec::new(),
     };
     let src = module.src;
-    for c in found {
+    for c in root.all_of(if calls { INDEXED } else { ASSIGNMENTS }) {
         if c.kind() != "call_expression" {
             if let Some(l) = c.field(F::Left)
                 && l.kind() == "identifier"
@@ -562,8 +436,7 @@ fn index_module<'m>(
             }
             _ => continue,
         };
-        let (start, end) = (c.start_byte(), c.end_byte());
-        out.calls.push((key, CallRef { m, start, end }));
+        out.calls.push((key, CallRef { m, call: c.id() }));
     }
     let Some(pkg) = auto_package(packages, &module.path) else {
         return out;
@@ -686,7 +559,7 @@ impl<'m> Ctx<'m> {
     }
 
     fn cite(&self, at: At<'m>) -> Cite {
-        let (start, end) = lines(at.n);
+        let (start, end) = at.n.lines();
         Cite {
             file: self.mods[at.m].path.clone(),
             start,
@@ -709,11 +582,8 @@ impl<'m> Ctx<'m> {
             &utils,
             threads,
             |&m| mods[m].src.len(),
-            Parsers::default,
-            |parsers, _, &m| {
-                let tree = mods[m].tree.get_or_init(|| parsers.parse(&mods[m]));
-                index_module(packages, m, &mods[m], tree.root_node(), false).auto
-            },
+            || (),
+            |(), _, &m| index_module(packages, m, &mods[m], mods[m].tree().root(), false).auto,
         );
         for (&m, names) in utils.iter().zip(declared) {
             for key in names {
@@ -743,16 +613,16 @@ impl<'m> Ctx<'m> {
             mods,
             threads,
             |m| m.src.len(),
-            Parsers::default,
-            |parsers, m, module| {
-                let fresh = module.tree.get().is_none().then(|| parsers.parse(module));
+            || (),
+            |(), m, module| {
+                let fresh = module.tree.get().is_none().then(|| module.parse());
                 let tree = fresh.as_ref().unwrap_or_else(|| module.tree());
-                let root = tree.root_node();
-                let syntax_error = root.has_error();
+                let root = tree.root();
+                let syntax_error = tree.is_broken();
                 let ix = index_module(packages, m, module, root, evidence.is_none());
                 let exports = scope.exports_of(m, root, &ix.assigned);
                 let imports = scope.pending_imports(m, root);
-                let head = evidence.map(|(_, tsconfigs)| scope.head(m, root, tsconfigs));
+                let head = evidence.map(|(_, tsconfigs)| scope.head(m, tree, tsconfigs));
                 let builds_url = evidence.is_none() && builds_url(module.src, root);
                 if let Some(tree) = fresh
                     && evidence.is_none()
@@ -789,17 +659,12 @@ impl<'m> Ctx<'m> {
         }
     }
 
-    /// The node of call `c` in its module's tree: the deepest call spanning its byte range.
+    /// The node of call `c` in its module's tree.
     fn call_at(&self, c: CallRef) -> At<'m> {
-        let root = self.mods[c.m].tree().root_node();
-        let mut cur = root.descendant_for_byte_range(c.start, c.end);
-        while let Some(n) = cur {
-            if n.kind() == "call_expression" && n.byte_range() == (c.start..c.end) {
-                return At { m: c.m, n };
-            }
-            cur = n.parent();
+        At {
+            m: c.m,
+            n: self.mods[c.m].tree().node(c.call),
         }
-        unreachable!("a module's trees hold the same calls at the same byte ranges")
     }
 
     /// The declaration module `m`, an auto-import module, exports as `name`: the first of its
@@ -809,7 +674,7 @@ impl<'m> Ctx<'m> {
         let decls = read.entry(m).or_insert_with(|| {
             let module = &self.mods[m];
             let mut decls = HashMap::new();
-            for st in kids(module.tree().root_node()) {
+            for st in kids(module.tree().root()) {
                 if st.kind() != "export_statement" {
                     continue;
                 }
@@ -825,18 +690,9 @@ impl<'m> Ctx<'m> {
         decls.get(name).cloned()
     }
 
-    /// The function node of `p`: found below the smallest node spanning its byte range, else by
-    /// walking the module's tree.
-    fn func_node(&self, p: ParamRef) -> Option<TsNode<'m>> {
-        let root = self.mods[p.m].tree().root_node();
-        let mut cur = root.descendant_for_byte_range(p.start, p.end);
-        while let Some(n) = cur {
-            if n.id() == p.func {
-                return Some(n);
-            }
-            cur = n.parent();
-        }
-        find_node(root, p.func)
+    /// The function node of `p`.
+    fn func_node(&self, p: ParamRef) -> TsNode<'m> {
+        self.mods[p.m].tree().node(p.func)
     }
 
     /// What the statements directly in `scope` of module `m` declare as `name`, imports
@@ -877,8 +733,7 @@ impl<'m> Ctx<'m> {
                 let base = n.start_byte();
                 // Text between substitutions, including escapes, is literal.
                 let mut cursor = base + 1;
-                let mut c = n.walk();
-                for k in n.named_children(&mut c) {
+                for k in n.named_children() {
                     if k.kind() != "template_substitution" {
                         continue;
                     }
@@ -886,7 +741,7 @@ impl<'m> Ctx<'m> {
                     if !lit.is_empty() {
                         parts.push(Part::Lit(lit.to_string()));
                     }
-                    let inner = k.named_child(0);
+                    let inner = k.first_named();
                     let v = inner.map_or(Val::Unknown, |e| self.eval(At { m: at.m, n: e }, env, d));
                     parts.extend(to_parts(v));
                     cursor = k.end_byte();
@@ -936,7 +791,7 @@ impl<'m> Ctx<'m> {
             | "parenthesized_expression"
             | "as_expression"
             | "satisfies_expression"
-            | "non_null_expression" => match n.named_child(0) {
+            | "non_null_expression" => match n.first_named() {
                 Some(e) => self.eval(At { m: at.m, n: e }, env, d),
                 None => Val::Unknown,
             },
@@ -947,8 +802,7 @@ impl<'m> Ctx<'m> {
             "object" => {
                 let mut props = Vec::new();
                 let mut open = false;
-                let mut c = n.walk();
-                for k in n.named_children(&mut c) {
+                for k in n.named_children() {
                     match k.kind() {
                         "pair" => {
                             let (Some(key), Some(value)) = (k.field(F::Key), k.field(F::Value))
@@ -988,7 +842,7 @@ impl<'m> Ctx<'m> {
                             }
                         }
                         "spread_element" => {
-                            let Some(inner) = k.named_child(0) else {
+                            let Some(inner) = k.first_named() else {
                                 continue;
                             };
                             let inner = At { m: at.m, n: inner };
@@ -1086,7 +940,7 @@ impl<'m> Ctx<'m> {
     ) -> Option<Result<bool, ParamRef>> {
         let mut n = c.n;
         while n.kind() == "parenthesized_expression" {
-            n = n.named_child(0)?;
+            n = n.first_named()?;
         }
         if n.kind() != "binary_expression" {
             return None;
@@ -1122,7 +976,7 @@ impl<'m> Ctx<'m> {
     fn presence_test(&self, c: At<'m>) -> bool {
         let mut n = c.n;
         while n.kind() == "parenthesized_expression" {
-            match n.named_child(0) {
+            match n.first_named() {
                 Some(x) => n = x,
                 None => return false,
             }
@@ -1142,7 +996,7 @@ impl<'m> Ctx<'m> {
     fn conditional_keys(&self, at: At<'m>, env: &Rc<Env<'m>>, d: usize) -> Option<Vec<String>> {
         let mut n = at.n;
         while n.kind() == "parenthesized_expression" {
-            n = n.named_child(0)?;
+            n = n.first_named()?;
         }
         let branches: Vec<TsNode> = match n.kind() {
             "ternary_expression" => {
@@ -1171,7 +1025,7 @@ impl<'m> Ctx<'m> {
             "property_identifier" | "number" => Some(self.txt(key).to_string()),
             "string" => Some(unquote(self.txt(key))),
             "computed_property_name" => {
-                let e = key.n.named_child(0)?;
+                let e = key.n.first_named()?;
                 match self.eval(At { m: key.m, n: e }, env, d) {
                     Val::Str(p) => lit(&p),
                     _ => None,
@@ -1268,7 +1122,7 @@ impl<'m> Ctx<'m> {
         returns_of(body, &mut returns);
         match returns.as_slice() {
             [] => Val::Undefined,
-            [r] => match r.named_child(0) {
+            [r] => match r.first_named() {
                 Some(e) => self.eval(At { m: fun.m, n: e }, &env, d),
                 None => Val::Undefined,
             },
@@ -1331,10 +1185,9 @@ impl<'m> Ctx<'m> {
             return Val::Unknown;
         }
         let module = &self.mods[m];
-        let root = module.tree().root_node();
+        let root = module.tree().root();
         let env = Rc::new(Env::default());
-        let mut c = root.walk();
-        for st in root.named_children(&mut c) {
+        for st in root.named_children() {
             if st.kind() != "export_statement" {
                 continue;
             }
@@ -1376,7 +1229,8 @@ impl<'m> Ctx<'m> {
                         };
                     }
                 }
-                (None, Some(s)) => {
+                // `export type *` passes on no value.
+                (None, Some(s)) if !marked_type(st) => {
                     if let Some(t) = self.resolve_module(m, s) {
                         match self.export(t, name, d, hops + 1) {
                             Val::Unknown => {}
@@ -1622,18 +1476,12 @@ impl<'m> Ctx<'m> {
             };
             let module = &self.mods[m];
             let row = u.cite.start.saturating_sub(1);
-            let Some(text) = module.src.split('\n').nth(row) else {
+            let Some(text) = module.src.split_inclusive('\n').nth(row) else {
                 continue;
             };
-            let end = text.trim_end().len();
-            let point = tree_sitter::Point {
-                row,
-                column: end.saturating_sub(1),
-            };
-            let mut cur = module
-                .tree()
-                .root_node()
-                .descendant_for_point_range(point, point);
+            let before = text.as_ptr().addr() - module.src.as_ptr().addr();
+            let last = text.trim_end().len().saturating_sub(1);
+            let mut cur = Some(module.tree().at(before + last));
             let mut names = Vec::new();
             while let Some(n) = cur {
                 if let Some(name) = scope_name(module, n) {
@@ -1704,7 +1552,7 @@ impl<'m> Ctx<'m> {
                 let cite = match self.by_path.get(p.as_str()) {
                     Some(&m) => {
                         let module = &self.mods[m];
-                        let root = module.tree().root_node();
+                        let root = module.tree().root();
                         kids(root)
                             .into_iter()
                             .find(|s| {
@@ -1754,7 +1602,7 @@ impl<'m> Ctx<'m> {
                 continue;
             };
             let module = &self.mods[m];
-            for st in kids(module.tree().root_node()) {
+            for st in kids(module.tree().root()) {
                 if st.kind() != "export_statement" || marked_type(st) {
                     continue;
                 }
@@ -2042,7 +1890,7 @@ impl<'m> Ctx<'m> {
     /// The module whose default export module `m` re-exports as its own.
     fn default_source(&self, m: usize) -> Option<usize> {
         let module = &self.mods[m];
-        kids(module.tree().root_node()).into_iter().find_map(|st| {
+        kids(module.tree().root()).into_iter().find_map(|st| {
             if st.kind() != "export_statement" || marked_type(st) {
                 return None;
             }
@@ -2189,12 +2037,9 @@ impl<'m> Ctx<'m> {
         match self.force(t, 0) {
             Val::Array(array) => {
                 let mut values = Vec::new();
-                let mut cursor = array.at.n.walk();
-                for n in array.at.n.named_children(&mut cursor) {
-                    if n.kind() != "comment" {
-                        let at = At { m: array.at.m, n };
-                        values.push(quote(self.eval(at, &array.env, 0))?);
-                    }
+                for n in array.at.n.named_children() {
+                    let at = At { m: array.at.m, n };
+                    values.push(quote(self.eval(at, &array.env, 0))?);
                 }
                 Some(format!("[{}]", values.join(", ")))
             }
@@ -2361,7 +2206,7 @@ impl<'m> Ctx<'m> {
         let urls = self.dapr_candidates(DAPR_BASE);
         let headers = self.dapr_candidates("dapr-app-id");
         // Imports become known after indexing. Parse any additional callers
-        // in parallel. Each worker reuses its parser across modules.
+        // in parallel.
         let missing: Vec<_> = self
             .mods
             .iter()
@@ -2376,9 +2221,9 @@ impl<'m> Ctx<'m> {
                 &missing,
                 self.threads,
                 |m| m.src.len(),
-                Parsers::default,
-                |parsers, _, module| {
-                    module.tree.get_or_init(|| parsers.parse(module));
+                || (),
+                |(), _, module| {
+                    module.tree();
                 },
             );
         }
@@ -2396,15 +2241,13 @@ impl<'m> Ctx<'m> {
             if !url && !header && !client {
                 continue;
             }
-            let mut calls = Vec::new();
-            all_of(module.tree().root_node(), &["call_expression"], &mut calls);
-            for c in calls {
+            for c in module.tree().root().all_of(&["call_expression"]) {
                 let at = At { m, n: c };
                 // A header-only candidate needs a separate options argument.
                 if !client
                     && !url
                     && c.field(F::Arguments)
-                        .is_none_or(|a| a.named_child_count() < 2)
+                        .is_none_or(|a| a.named_children().count() < 2)
                 {
                     continue;
                 }
@@ -2486,14 +2329,11 @@ impl<'m> Ctx<'m> {
             Val::Obj(o) => o.props.iter().any(|(key, t)| {
                 matches!(key.as_str(), "url" | "baseURL") && has_dapr_url(&self.force(t, 0))
             }),
-            Val::Array(array) => {
-                let mut cursor = array.at.n.walk();
-                array.at.n.named_children(&mut cursor).any(|n| {
-                    !is_function(n.kind())
-                        && !matches!(n.kind(), "call_expression" | "comment")
-                        && has_dapr_url(&self.eval(At { m: array.at.m, n }, &array.env, 0))
-                })
-            }
+            Val::Array(array) => array.at.n.named_children().any(|n| {
+                !is_function(n.kind())
+                    && n.kind() != "call_expression"
+                    && has_dapr_url(&self.eval(At { m: array.at.m, n }, &array.env, 0))
+            }),
             value => has_dapr_url(&value) || self.txt(at).contains(DAPR_INVOKE),
         }
     }
@@ -2584,7 +2424,7 @@ impl<'m> Ctx<'m> {
                 continue;
             }
             if node.kind() == "await_expression" {
-                node = node.named_child(0).unwrap_or(node);
+                node = node.first_named().unwrap_or(node);
                 continue;
             }
             break;
@@ -2638,10 +2478,7 @@ impl<'m> Ctx<'m> {
         let mut detail = String::new();
         for (i, (f, _)) in chain.iter().enumerate() {
             let held = if i == 0 { site.call } else { chain[i - 1].1 };
-            let fname = self
-                .func_node(*f)
-                .and_then(|n| function_name(&self.mods[f.m], n))
-                .unwrap_or_default();
+            let fname = function_name(&self.mods[f.m], self.func_node(*f)).unwrap_or_default();
             let c = self.cite(held);
             detail.push_str(&format!(
                 "{}via `{fname}` at {}:{}",
@@ -2901,8 +2738,7 @@ impl<'m> Ctx<'m> {
 
     /// The calls of the function `up` whose parameters a call depends on.
     fn callers_for(&self, chain: &[(ParamRef, At<'m>)], up: ParamRef) -> Callers<'m> {
-        let fnode = self.func_node(up);
-        let name = fnode.and_then(|n| function_name(&self.mods[up.m], n));
+        let name = function_name(&self.mods[up.m], self.func_node(up));
         let callers = name.map_or_else(Rc::default, |n| self.callers_of(n, up));
         if callers.is_empty() {
             return Callers::Nobody(format!(
@@ -3072,9 +2908,9 @@ impl<'m> Ctx<'m> {
     fn find_callers(&self, name: &str, f: ParamRef) -> Vec<At<'m>> {
         let root = Rc::new(Env::default());
         let fnode = self.func_node(f);
-        if let Some(method) = fnode.filter(|n| n.kind() == "method_definition") {
+        if fnode.kind() == "method_definition" {
             // `this.name(...)` inside the class that defines the method.
-            let class = method.parent();
+            let class = fnode.parent();
             return self
                 .calls_by_name
                 .get(&format!("this.{name}"))
@@ -3193,13 +3029,7 @@ impl<'m> Ctx<'m> {
             if !self.builds_url[m] {
                 continue;
             }
-            let mut templates = Vec::new();
-            all_of(
-                module.tree().root_node(),
-                &["template_string"],
-                &mut templates,
-            );
-            for t in templates {
+            for t in module.tree().root().all_of(&["template_string"]) {
                 if !url_template(t, module.src) {
                     continue;
                 }
@@ -3226,12 +3056,10 @@ impl<'m> Ctx<'m> {
                 };
                 // The base must not be the path parameter itself, and the template must sit in
                 // the function that owns the parameter.
-                let Some(fnode) = self.func_node(p) else {
-                    continue;
-                };
                 if p.m != m {
                     continue;
                 }
+                let fnode = self.func_node(p);
                 let Some(name) = function_name(module, fnode) else {
                     continue;
                 };
@@ -3360,11 +3188,9 @@ impl<'m> Ctx<'m> {
             if egress.allows(&module.path) || !tails.iter().any(|t| module.src.contains(t)) {
                 continue;
             }
-            let mut calls = Vec::new();
-            all_of(module.tree().root_node(), &["call_expression"], &mut calls);
             // Reported calls by their lines, then the callee's offset.
             let mut found: Vec<((usize, usize), usize, &str)> = Vec::new();
-            for c in calls {
+            for c in module.tree().root().all_of(&["call_expression"]) {
                 let Some(f) = callee(c) else { continue };
                 let Some(name) = egress.functions.iter().find(|x| written(f, module.src, x)) else {
                     continue;
@@ -3376,7 +3202,7 @@ impl<'m> Ctx<'m> {
                 {
                     continue;
                 }
-                found.push((lines(c), f.start_byte(), name));
+                found.push((c.lines(), f.start_byte(), name));
             }
             found.sort_unstable();
             for same in found.chunk_by(|a, b| a.0 == b.0) {
@@ -3552,9 +3378,7 @@ impl<'m> Ctx<'m> {
             if !requests.iter().any(|r| r.range.0 == m) {
                 continue;
             }
-            let mut objs = Vec::new();
-            all_of(module.tree().root_node(), &["object"], &mut objs);
-            for o in objs {
+            for o in module.tree().root().all_of(&["object"]) {
                 for k in kids(o) {
                     let (key, value) = match k.kind() {
                         "pair" => (
@@ -3644,10 +3468,10 @@ enum Pending {
 /// references to other bindings, and the marker itself as candidates.
 fn can_supply_dapr(module: &Module, decl: TsNode) -> bool {
     let value = if decl.kind() == "lexical_declaration"
-        && decl.child(0).is_some_and(|k| k.kind() == "const")
-        && decl.named_child_count() == 1
+        && decl.children().next().is_some_and(|k| k.kind() == "const")
+        && decl.named_children().count() == 1
     {
-        let Some(v) = decl.named_child(0).and_then(|n| n.field(F::Value)) else {
+        let Some(v) = decl.first_named().and_then(|n| n.field(F::Value)) else {
             return true;
         };
         v
@@ -3664,14 +3488,9 @@ fn can_supply_dapr(module: &Module, decl: TsNode) -> bool {
             }
             let name = value.field(F::Name);
             let params = param_names(module, value);
-            let mut refs = Vec::new();
-            all_of(
-                value,
-                &["identifier", "shorthand_property_identifier", "this"],
-                &mut refs,
-            );
-            if refs.iter().any(|r| {
-                Some(*r) != name && !params.iter().any(|p| p == &module.src[r.byte_range()])
+            let mut refs = value.all_of(&["identifier", "shorthand_property_identifier", "this"]);
+            if refs.any(|r| {
+                Some(r) != name && !params.iter().any(|p| p == &module.src[r.byte_range()])
             }) {
                 return true;
             }
@@ -3707,12 +3526,13 @@ enum Def {
 }
 
 /// What a module exports: by name, the first statement exporting a name deciding it unless it
-/// exports a type and a later one a value of that name, and the modules `export *` re-exports,
-/// in order.
+/// exports a type and a later one a value of that name, and the modules `export *` and
+/// `export type *` re-export, in order.
 #[derive(Default)]
 struct Exports {
     names: HashMap<String, Export>,
     stars: Vec<usize>,
+    type_stars: Vec<usize>,
 }
 
 impl Exports {
@@ -3783,7 +3603,7 @@ impl ImportScope<'_, '_> {
                 continue;
             };
             let spec = unquote(&module.src[source.byte_range()]);
-            let (start, end) = lines(st);
+            let (start, end) = st.lines();
             let names = imported_names(module, st);
             // `#imports` names no file: each name imported from it is the package's
             // auto-import of that name.
@@ -3813,14 +3633,8 @@ impl ImportScope<'_, '_> {
         let Some(names) = auto else {
             return out;
         };
-        let mut refs = Vec::new();
-        all_of(
-            root,
-            &["identifier", "shorthand_property_identifier"],
-            &mut refs,
-        );
         let mut scopes: HashMap<usize, HashSet<&str>> = HashMap::new();
-        for r in refs {
+        for r in root.all_of(&["identifier", "shorthand_property_identifier"]) {
             let Some(&t) = names.get(&module.src[r.byte_range()]) else {
                 continue;
             };
@@ -3831,7 +3645,7 @@ impl ImportScope<'_, '_> {
                 continue;
             }
             auto_seen.insert(t);
-            let (start, end) = lines(r);
+            let (start, end) = r.lines();
             out.push(Pending::Auto(Import {
                 to: Target::Module(t),
                 dapr: true,
@@ -3929,16 +3743,16 @@ impl ImportScope<'_, '_> {
             if st.kind() != "export_statement" {
                 continue;
             }
-            // `export type { ... }`, with or without a source, exports types alone.
+            // `export type { ... }`, with or without a source, and `export type *` export
+            // types alone.
             let typed = marked_type(st);
-            let mut c = st.walk();
             let ty = |d: TsNode| {
                 matches!(
                     d.kind(),
                     "interface_declaration" | "type_alias_declaration" | "ambient_declaration"
                 )
             };
-            if !typed && st.children(&mut c).any(|k| k.kind() == "default") {
+            if !typed && st.children().any(|k| k.kind() == "default") {
                 // `export default function name` exports the function as `default` alone: its
                 // name binds it in the module but is no export. A name the default export
                 // declares or refers to is its local name, and an imported binding it refers
@@ -4027,9 +3841,15 @@ impl ImportScope<'_, '_> {
                     {
                         Some(ns) => {
                             if let Some(n) = kids(ns).first() {
-                                out.add(text(*n), Export::Whole(target));
+                                let export = if typed {
+                                    Export::Type
+                                } else {
+                                    Export::Whole(target)
+                                };
+                                out.add(text(*n), export);
                             }
                         }
+                        None if typed => out.type_stars.extend(target),
                         None => out.stars.extend(target),
                     }
                 }
@@ -4057,12 +3877,17 @@ impl ImportScope<'_, '_> {
             },
             Some(Export::From(None, _)) => Def::Unknown,
             Some(Export::Whole(target)) => target.map_or(Def::Unknown, |t| Def::Module(t, true)),
-            None => exports
-                .stars
-                .iter()
-                .map(|&s| self.defining(s, name, seen))
-                .find(|d| *d != Def::Unknown)
-                .unwrap_or(Def::Unknown),
+            None => {
+                let mut among = |stars: &[usize]| {
+                    stars
+                        .iter()
+                        .map(|&s| self.defining(s, name, seen))
+                        .find(|d| *d != Def::Unknown)
+                };
+                among(&exports.stars)
+                    .or_else(|| among(&exports.type_stars).map(|_| Def::Type))
+                    .unwrap_or(Def::Unknown)
+            }
         }
     }
 
@@ -4182,17 +4007,12 @@ fn type_only(st: TsNode) -> bool {
     } else {
         kids(clause)
     };
-    let specs: Vec<TsNode> = specs
-        .into_iter()
-        .filter(|k| k.kind() != "comment")
-        .collect();
     !specs.is_empty() && specs.into_iter().all(marked_type)
 }
 
 /// Whether a statement or specifier is marked `type` (or `typeof`).
 fn marked_type(n: TsNode) -> bool {
-    let mut c = n.walk();
-    n.children(&mut c)
+    n.children()
         .any(|k| !k.is_named() && matches!(k.kind(), "type" | "typeof"))
 }
 
@@ -4232,9 +4052,8 @@ fn declared_at<'s>(
             }
             "catch_clause" => bound_by(p.field(F::Parameter)),
             "for_in_statement" => {
-                let mut c = p.walk();
-                p.children(&mut c)
-                    .any(|k| matches!(k.kind(), "const" | "let" | "var"))
+                p.children()
+                    .any(|k| matches!(k.kind(), "const" | "let" | "var" | "using"))
                     && bound_by(p.field(F::Left))
             }
             "for_statement" => p.field(F::Initializer).is_some_and(|i| {
@@ -4374,26 +4193,16 @@ enum Binding {
 }
 
 /// Nodes below which nothing binds a value at run time: types, `declare` forms and signatures.
-const TYPE_LEVEL: [&str; 11] = [
+const TYPE_LEVEL: [&str; 5] = [
     "ambient_declaration",
     "interface_declaration",
     "type_alias_declaration",
-    "type_annotation",
     "function_signature",
-    "function_type",
-    "constructor_type",
-    "method_signature",
-    "abstract_method_signature",
-    "call_signature",
-    "construct_signature",
+    "type",
 ];
 
 /// Every value binding of module `m`, by name, wherever it is: imports, declarations at any
 /// depth, function and class expression names, parameters, patterns, catch and loop bindings.
-///
-/// `using name = value` and `await using name = value` declare `name`, but tree-sitter-typescript
-/// 0.23.2 has no `using` declaration and reads them as an assignment to `name`, so this walk
-/// does not see them: [`Ctx::callee_declaration`] takes any assigned name as rebound instead.
 fn module_bindings<'s>(m: &Module<'s>) -> HashMap<&'s str, Vec<Binding>> {
     let text = |n: TsNode| &m.src[n.byte_range()];
     let top = |d: TsNode| {
@@ -4416,7 +4225,7 @@ fn module_bindings<'s>(m: &Module<'s>) -> HashMap<&'s str, Vec<Binding>> {
         }
         names
     };
-    let mut stack = vec![m.tree().root_node()];
+    let mut stack = vec![m.tree().root()];
     while let Some(n) = stack.pop() {
         if TYPE_LEVEL.contains(&n.kind()) {
             continue;
@@ -4436,9 +4245,8 @@ fn module_bindings<'s>(m: &Module<'s>) -> HashMap<&'s str, Vec<Binding>> {
             "arrow_function" => add(pattern(n.field(F::Parameter)), Binding::Other),
             "catch_clause" => add(pattern(n.field(F::Parameter)), Binding::Other),
             "for_in_statement" => {
-                let mut c = n.walk();
-                if n.children(&mut c)
-                    .any(|k| matches!(k.kind(), "const" | "let" | "var"))
+                if n.children()
+                    .any(|k| matches!(k.kind(), "const" | "let" | "var" | "using"))
                 {
                     add(pattern(n.field(F::Left)), Binding::Other);
                 }
@@ -4450,13 +4258,8 @@ fn module_bindings<'s>(m: &Module<'s>) -> HashMap<&'s str, Vec<Binding>> {
             | "enum_declaration"
             | "internal_module"
             | "module" => {
-                // A namespace may be read as an expression statement.
-                let decl = n
-                    .parent()
-                    .filter(|p| p.kind() == "expression_statement")
-                    .unwrap_or(n);
                 let b = match n.kind() {
-                    _ if !top(decl) => Binding::Other,
+                    _ if !top(n) => Binding::Other,
                     "function_declaration" | "generator_function_declaration" => {
                         Binding::TopFunction
                     }
@@ -4721,9 +4524,8 @@ fn builds_url(src: &str, root: TsNode) -> bool {
     if !may_build_url(src) {
         return false;
     }
-    let mut templates = Vec::new();
-    all_of(root, &["template_string"], &mut templates);
-    templates.into_iter().any(|t| url_template(t, src))
+    root.all_of(&["template_string"])
+        .any(|t| url_template(t, src))
 }
 
 /// Whether a module may hold a template the `http.client` rule reads: one that starts with a
@@ -5307,31 +5109,6 @@ fn normalize(p: &str) -> Option<String> {
     Some(out.join("/"))
 }
 
-/// The node below `root` (inclusive) with the id `id`, found by one cursor walking the tree.
-fn find_node(root: TsNode, id: usize) -> Option<TsNode> {
-    let mut c = root.walk();
-    let mut depth = 0usize;
-    loop {
-        if c.node().id() == id {
-            return Some(c.node());
-        }
-        if c.goto_first_child() {
-            depth += 1;
-            continue;
-        }
-        loop {
-            if depth == 0 {
-                return None;
-            }
-            if c.goto_next_sibling() {
-                break;
-            }
-            c.goto_parent();
-            depth -= 1;
-        }
-    }
-}
-
 /// The name a function is called by: its own, or that of the variable or property holding it.
 fn function_name<'a>(m: &'a Module, f: TsNode) -> Option<&'a str> {
     if let Some(n) = f.field(F::Name) {
@@ -5364,8 +5141,7 @@ fn scope_name<'a>(m: &'a Module, n: TsNode) -> Option<&'a str> {
 
 /// Return statements of a function body, not those of nested functions.
 fn returns_of<'t>(n: TsNode<'t>, out: &mut Vec<TsNode<'t>>) {
-    let mut c = n.walk();
-    for k in n.named_children(&mut c) {
+    for k in n.named_children() {
         if k.kind() == "return_statement" {
             out.push(k);
         } else if !is_function(k.kind()) && k.kind() != "class_declaration" {
@@ -5379,8 +5155,7 @@ fn binds(m: &Module, pattern: TsNode, name: &str) -> Option<Vec<String>> {
     match pattern.kind() {
         "identifier" => (&m.src[pattern.byte_range()] == name).then(Vec::new),
         "object_pattern" => {
-            let mut c = pattern.walk();
-            for k in pattern.named_children(&mut c) {
+            for k in pattern.named_children() {
                 match k.kind() {
                     "shorthand_property_identifier_pattern" if &m.src[k.byte_range()] == name => {
                         return Some(vec![name.to_string()]);
@@ -5420,9 +5195,8 @@ fn declared<'m>(m: &'m Module, set: &HashSet<&str>, d: TsNode<'m>) -> Vec<(Strin
             }
         }
         "lexical_declaration" | "variable_declaration" => {
-            let constant = d.child(0).is_some_and(|k| k.kind() == "const");
-            let mut c = d.walk();
-            for v in d.named_children(&mut c) {
+            let constant = d.children().next().is_some_and(|k| k.kind() == "const");
+            for v in d.named_children() {
                 if v.kind() != "variable_declarator" {
                     continue;
                 }
@@ -5477,9 +5251,7 @@ fn assigned(m: &Module, set: &HashSet<&str>, scope: TsNode, name: &str) -> bool 
     if !set.contains(name) {
         return false;
     }
-    let mut found = Vec::new();
-    all_of(scope, ASSIGNMENTS, &mut found);
-    found.iter().any(|a| {
+    scope.all_of(ASSIGNMENTS).any(|a| {
         a.field(F::Left)
             .is_some_and(|l| l.kind() == "identifier" && &m.src[l.byte_range()] == name)
     })
@@ -5490,8 +5262,7 @@ fn assigned(m: &Module, set: &HashSet<&str>, scope: TsNode, name: &str) -> bool 
 /// export.
 fn scope_decls<'m>(m: &'m Module, set: &HashSet<&str>, scope: TsNode<'m>) -> Decls<'m> {
     let mut out = Decls::new();
-    let mut c = scope.walk();
-    for st in scope.named_children(&mut c) {
+    for st in scope.named_children() {
         match st.kind() {
             "export_statement" => {
                 if let Some(d) = st.field(F::Declaration) {
@@ -5505,14 +5276,10 @@ fn scope_decls<'m>(m: &'m Module, set: &HashSet<&str>, scope: TsNode<'m>) -> Dec
                     continue;
                 };
                 let spec = unquote(&m.src[source.byte_range()]);
-                let Some(clause) = st
-                    .named_children(&mut st.walk())
-                    .find(|k| k.kind() == "import_clause")
-                else {
+                let Some(clause) = st.named_children().find(|k| k.kind() == "import_clause") else {
                     continue;
                 };
-                let mut cc = clause.walk();
-                for c in clause.named_children(&mut cc) {
+                for c in clause.named_children() {
                     match c.kind() {
                         "identifier" => {
                             out.entry(m.src[c.byte_range()].to_string())
@@ -5529,8 +5296,7 @@ fn scope_decls<'m>(m: &'m Module, set: &HashSet<&str>, scope: TsNode<'m>) -> Dec
                             }
                         }
                         "named_imports" => {
-                            let mut sc = c.walk();
-                            for s in c.named_children(&mut sc) {
+                            for s in c.named_children() {
                                 let n = s.field(F::Name).map(|x| &m.src[x.byte_range()]);
                                 let a = s.field(F::Alias).map(|x| &m.src[x.byte_range()]);
                                 if let Some(key) = a.or(n) {
@@ -5578,9 +5344,9 @@ fn param_names(m: &Module, f: TsNode) -> Vec<String> {
 /// Whether template `t` substitutes exactly the identifier `name` somewhere.
 fn template_uses(m: &Module, t: TsNode, name: &str) -> bool {
     !name.is_empty()
-        && t.named_children(&mut t.walk()).any(|k| {
+        && t.named_children().any(|k| {
             k.kind() == "template_substitution"
-                && k.named_child(0)
+                && k.first_named()
                     .is_some_and(|e| e.kind() == "identifier" && &m.src[e.byte_range()] == name)
         })
 }
@@ -5607,10 +5373,7 @@ fn written(f: TsNode, src: &str, name: &str) -> bool {
                 return false;
             }
             while matches!(o.kind(), "parenthesized_expression" | "non_null_expression") {
-                let Some(x) = o
-                    .named_children(&mut o.walk())
-                    .find(|x| x.kind() != "comment")
-                else {
+                let Some(x) = o.first_named() else {
                     return false;
                 };
                 o = x;
@@ -5621,8 +5384,7 @@ fn written(f: TsNode, src: &str, name: &str) -> bool {
     }
 }
 
-/// The callee of a call. The grammar reads `await f<T>(x)` as a call of `await f<T>`, and
-/// `f<T>` as an instantiation; both are unwrapped to `f`.
+/// The callee of a call, without what wraps it: parentheses, `await`, `!` and type arguments.
 fn callee(call: TsNode) -> Option<TsNode> {
     let mut f = call.field(F::Function)?;
     loop {
@@ -5631,22 +5393,9 @@ fn callee(call: TsNode) -> Option<TsNode> {
             | "parenthesized_expression"
             | "instantiation_expression"
             | "non_null_expression" => {
-                f = f.named_child(0)?;
+                f = f.first_named()?;
             }
             _ => return Some(f),
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    #[test]
-    fn every_field_the_rules_read_is_in_the_grammar() {
-        for ids in [&*super::FIELD_IDS, &*super::TSX_FIELD_IDS] {
-            for (name, id) in super::FIELD_NAMES.iter().zip(ids.ids) {
-                assert_ne!(id, 0, "the grammar has no field {name:?}");
-            }
-        }
-        assert_ne!(super::FIELD_IDS.count, super::TSX_FIELD_IDS.count);
     }
 }

@@ -30,7 +30,7 @@ Threatmap finds every module that may reach the target function as a fixpoint:
 
 If a bare or scoped specifier matches one tracked file under `compilerOptions.baseUrl` of a tracked `tsconfig*.json` in an ancestor directory, Threatmap resolves an `import` or load to that file normally. If it matches multiple files across base URLs, or appears in `export ... from` through a `baseUrl`, Threatmap treats it as unfollowed.
 
-A module or file mentions the function when it contains any exported name of the function as a whole word (with identifier escapes decoded). It also counts as a mention when an unfollowed specifier (`import`, `export ... from`, `import()`, `require()`, or `import x = require()`) ends with the stem of a leaking module. In unparsed files and lines with syntax errors, a stem matches inside a quoted path after `/` or an alias sigil as the last segment (with or without an extension, or before `/index`). Stems are the filenames without extension (or parent directory name for `index.*`) of the defining module and every leaking module. Stems in ordinary text, comments, URLs, or bare quoted words do not count.
+A module or file mentions the function when it contains any exported name of the function as a whole word (with identifier escapes decoded). It also counts as a mention when an unfollowed specifier (`import`, `export ... from`, `import()`, `require()`, or `import x = require()`) ends with the stem of a leaking module. In unparsed files and files with a syntax error, a stem matches inside a quoted path after `/` or an alias sigil as the last segment (with or without an extension, or before `/index`). Stems are the filenames without extension (or parent directory name for `index.*`) of the defining module and every leaking module. Stems in ordinary text, comments, URLs, or bare quoted words do not count.
 
 ## Candidate contributions and leaking
 
@@ -55,7 +55,7 @@ For evidence alone, Threatmap also parses test and fixture paths, oversized file
 Calls are hashed by argument shape rather than raw text:
 
 - Literals hash by value. `'a'`, `"a"`, and `` `a` `` produce the same value, `10` and `0xa` produce the same value, and array holes count by position.
-- Template strings preserve each substitution's shape.
+- Template strings preserve each substitution's shape. A tagged template also keeps its literal text as written, because a tag can read it raw: `` String.raw`\x61` `` and `` String.raw`a` `` differ.
 - Identifiers and member chains (`app`, `this.base`, `cfg.routes.a`) stay as written.
 - Objects preserve each key and its value's shape in source order. Arrays preserve elements. Calls preserve the callee and arguments.
 - Functions, arrow functions, and methods hash as `<fn/N>` (`N` being parameter count) without their bodies, except immediately invoked functions, whose bodies hash in full.

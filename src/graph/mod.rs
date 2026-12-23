@@ -16,6 +16,7 @@ pub mod guard;
 pub mod json;
 pub mod openapi;
 pub mod router;
+mod syntax;
 pub mod ts;
 
 use router::{Piece, Router};
@@ -26,7 +27,7 @@ use tree_sitter::{Language, Parser, Tree};
 
 /// Rules and what they extract; recorded in the snapshot with the graph, beside the conventions
 /// they were given.
-pub const DESCRIPTION: &str = "interface graph v14 (input coverage, requested route identity, Dapr options and imported URLs and headers, gateway matches and filters, resolved scopes, Go package scopes; calls matched as h3/radix3 route; repository conventions \
+pub const DESCRIPTION: &str = "interface graph v15 (type-only re-exports of whole modules, tuple labels, tagged templates with type arguments and raw escapes, input coverage, requested route identity, Dapr options and imported URLs and headers, gateway matches and filters, resolved scopes, Go package scopes; calls matched as h3/radix3 route; repository conventions \
 from .threatmap.toml; unresolved sites with their enclosing function and candidate routes, an \
 invocation whose app id is not a literal with those its path reaches in any service): route.nitro, route.reexport, invoke.client, invoke.dapr-header, invoke.dapr-url, \
 invoke.wrapper (up to three hops), http.client, operation.define, operation.route, acl.callers, keys.trust, \
@@ -72,6 +73,7 @@ pub struct SourceFile {
     /// A syntax tree depends on the file's contents and extension alone. Keep Go
     /// trees and the TypeScript trees reused by graph rules with unchanged files.
     tree: OnceLock<Tree>,
+    syntax: OnceLock<syntax::Tree>,
 }
 
 impl SourceFile {
@@ -87,6 +89,7 @@ impl SourceFile {
             invalid_utf8,
             read,
             tree: OnceLock::new(),
+            syntax: OnceLock::new(),
         }
     }
 }
@@ -692,7 +695,7 @@ pub const SCRIPT_EXTS: [&str; 14] = [
 ];
 
 /// Extensions of the files `callers:` evidence parses, declaration files aside: `.tsx` and
-/// `.jsx` with the TSX grammar, the others with the TypeScript grammar.
+/// `.jsx` with JSX.
 pub const PARSED_EXTS: [&str; 8] = [".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs"];
 
 /// Whether `callers:` evidence parses the file at `path` (see [`PARSED_EXTS`]).
