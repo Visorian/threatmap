@@ -1,0 +1,92 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://raw.githubusercontent.com/Visorian/threatmap/main/docs/schemas/diff.v1.json",
+  "title": "threatmap diff --json",
+  "type": "object",
+  "required": [
+    "schema", "tool", "repo", "base", "head", "joined", "checks", "coverage", "new_findings",
+    "files", "hidden", "findings", "routes", "operations", "modules", "edges", "guards",
+    "allow_list", "trust", "contracts", "unresolved"
+  ],
+  "properties": {
+    "schema": { "const": "threatmap.diff/v1" },
+    "tool": { "$ref": "common.v1.json#/$defs/tool" },
+    "repo": { "type": "string" },
+    "base": {
+      "description": "The revision compared with head. In impact and report documents it is the merge base.",
+      "$ref": "common.v1.json#/$defs/revision"
+    },
+    "head": { "$ref": "common.v1.json#/$defs/revision" },
+    "joined": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["name", "revision"],
+        "properties": {
+          "name": { "type": "string" },
+          "revision": { "$ref": "common.v1.json#/$defs/revision" }
+        }
+      }
+    },
+    "checks": { "$ref": "common.v1.json#/$defs/strings" },
+    "coverage": {
+      "type": "object",
+      "required": ["base", "head"],
+      "properties": {
+        "base": { "$ref": "common.v1.json#/$defs/repos" },
+        "head": { "$ref": "common.v1.json#/$defs/repos" }
+      }
+    },
+    "new_findings": { "$ref": "common.v1.json#/$defs/count" },
+    "zones": {
+      "description": "Present when the repository's own checks declare zones at either revision.",
+      "$ref": "#/$defs/changes"
+    },
+    "files": { "$ref": "#/$defs/changes" },
+    "hidden": { "$ref": "#/$defs/changes" },
+    "findings": { "$ref": "#/$defs/changes" },
+    "routes": { "$ref": "#/$defs/changes" },
+    "operations": { "$ref": "#/$defs/changes" },
+    "modules": { "$ref": "#/$defs/changes" },
+    "edges": { "$ref": "#/$defs/changes" },
+    "guards": { "$ref": "#/$defs/changes" },
+    "allow_list": { "$ref": "#/$defs/changes" },
+    "trust": { "$ref": "#/$defs/changes" },
+    "contracts": { "$ref": "#/$defs/changes" },
+    "unresolved": { "$ref": "#/$defs/changes" }
+  },
+  "$defs": {
+    "changes": { "type": "array", "items": { "$ref": "#/$defs/change" } },
+    "change": {
+      "type": "object",
+      "required": ["change", "what", "at", "cites"],
+      "properties": {
+        "change": {
+          "enum": [
+            "added", "removed", "changed", "moved", "new", "resolved", "unaccepted", "hidden",
+            "stale", "loose", "appeared", "disappeared"
+          ]
+        },
+        "what": { "type": "string" },
+        "at": { "$ref": "common.v1.json#/$defs/side" },
+        "cites": { "$ref": "common.v1.json#/$defs/cites" },
+        "routes": { "$ref": "common.v1.json#/$defs/strings" },
+        "section": {
+          "description": "The section of the check report a finding belongs to. The fields below come with it.",
+          "type": "string"
+        },
+        "id": { "type": "string" },
+        "status": { "$ref": "common.v1.json#/$defs/status" },
+        "enforce": { "$ref": "common.v1.json#/$defs/enforce" },
+        "state": { "$ref": "common.v1.json#/$defs/state" },
+        "reason": { "type": "string" },
+        "owner": { "type": "string" },
+        "expires": { "$ref": "common.v1.json#/$defs/date" },
+        "not_accepted": { "type": "string" },
+        "rule": { "type": "string" },
+        "ref": { "type": ["string", "null"] }
+      },
+      "dependentRequired": { "section": ["id", "status", "enforce", "state"] }
+    }
+  }
+}

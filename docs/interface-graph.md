@@ -25,7 +25,7 @@ Repository names resolve in this order:
 
 `threatmap graph --repo <checkout>[@<rev>] --out <file>` writes a portable JSON Lines graph file beside the target path and renames it into place atomically.
 
-The first line is a header (`"type": "graph"`) containing the format version, repository name, full 40-character commit SHA, conventions blob ID, extraction rules identifier, input coverage, and line counts for `nodes`, `edges`, and `unresolved`. The remaining lines hold the node, edge, and unresolved records that `threatmap graph` prints to stdout.
+The first line is a header (`"type": "graph"`) containing the format version, the [tool](report.md#json-documents) that wrote it, repository name, full 40-character commit SHA, conventions blob ID, extraction rules identifier, input coverage, and line counts for `nodes`, `edges`, and `unresolved`. The remaining lines hold the node, edge, and unresolved records that `threatmap graph` prints to stdout.
 
 `flows` and `diff` reject truncated files, other format versions, and graphs built with different extraction rules. `threatmap graph --format-id` prints `<format>-<rules hash>`, which stays identical across releases that do not change the graph format or extraction rules.
 
@@ -117,6 +117,7 @@ Otherwise it exits `0`, or `2` on an error.
 
 `flows --check --json` outputs a JSON object with these top-level keys:
 
+- `schema` and `tool`, as in every [JSON document](report.md#json-documents).
 - `repos`, `path_convention`, `contracts_paired`, and `checks`.
 - Built-in report sections (`calls_without_allowance`, `allowances_without_call`, `caller_keys_disagreeing`, `contracts_diverged`, `contracts_unpaired`, `operations_mismatched`, `paths_ambiguous`, `paths_catch_all`, and `unresolved`).
 - `zones_uncovered` (present only when checks declare zones).

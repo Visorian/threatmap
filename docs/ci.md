@@ -6,7 +6,7 @@ Interface checks run directly on Git checkouts and portable graph files without 
 
 GitHub releases attach two Linux x86_64 binaries built on Ubuntu 22.04, each with a `.sha256` file. Both require glibc 2.34 or newer (Ubuntu 22.04, Debian 12, RHEL 9, and later).
 
-- **`threatmap-ci-x86_64-linux`** is the slim CI build, roughly one-fifth the size of the full binary. Version 0.6.1 includes `graph`, `flows`, `diff`, `init`, `model`, `diagram`, `impact` and `evidence`. Check the commands in your pinned release with `threatmap --help`. Unsupported commands (`index`, `ask`, `mcp`, `replay`, benchmark commands) and `--db` exit `2` with a message naming the full build.
+- **`threatmap-ci-x86_64-linux`** is the slim CI build, roughly one-fifth the size of the full binary. Version 0.6.1 includes `graph`, `flows`, `diff`, `init`, `model`, `diagram`, `impact` and `evidence`. Later builds add `report`. Check your pinned release with `threatmap --version` and its commands with `threatmap --help`. Unsupported commands (`index`, `ask`, `mcp`, `replay`, benchmark commands) and `--db` exit `2` with a message naming the full build.
 - **`threatmap-x86_64-linux`** is the full build with every command.
 
 To build from source, run `cargo build --release` for the full binary or `cargo build --release --no-default-features` for the slim binary.

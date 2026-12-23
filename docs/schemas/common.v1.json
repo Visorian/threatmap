@@ -1,0 +1,68 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://raw.githubusercontent.com/Visorian/threatmap/main/docs/schemas/common.v1.json",
+  "title": "Definitions the Threatmap schemas share",
+  "$defs": {
+    "count": { "type": "integer", "minimum": 0 },
+    "strings": { "type": "array", "items": { "type": "string" } },
+    "revision": { "type": "string", "pattern": "^([0-9a-f]{40}|[0-9a-f]{64})$" },
+    "sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+    "date": { "type": "string", "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$" },
+    "side": { "description": "The side of a comparison. A run over one revision is head.", "enum": ["base", "head"] },
+    "tool": {
+      "description": "The program that wrote the document.",
+      "type": "object",
+      "required": ["name", "version", "format_id"],
+      "properties": {
+        "name": { "const": "threatmap" },
+        "version": { "type": "string" },
+        "format_id": {
+          "description": "The graph format and extraction rules, as threatmap graph --format-id prints them.",
+          "type": "string",
+          "pattern": "^[0-9]+-[0-9a-f]{16}$"
+        }
+      }
+    },
+    "cite": {
+      "type": "object",
+      "required": ["repo", "path", "start_line", "end_line", "commit"],
+      "properties": {
+        "repo": { "type": "string" },
+        "path": { "type": "string" },
+        "start_line": { "type": "integer" },
+        "end_line": { "type": "integer" },
+        "commit": { "$ref": "#/$defs/revision" }
+      }
+    },
+    "cites": { "type": "array", "items": { "$ref": "#/$defs/cite" } },
+    "repo": {
+      "type": "object",
+      "required": ["name", "revision", "coverage", "nodes", "edges", "unresolved"],
+      "properties": {
+        "name": { "type": "string" },
+        "revision": { "$ref": "#/$defs/revision" },
+        "coverage": {
+          "type": "object",
+          "required": ["tracked", "selected", "read", "skipped"],
+          "properties": {
+            "tracked": { "$ref": "#/$defs/count" },
+            "selected": { "$ref": "#/$defs/count" },
+            "read": { "$ref": "#/$defs/count" },
+            "skipped": {
+              "description": "The reason for each path.",
+              "type": "object",
+              "additionalProperties": { "type": "string" }
+            }
+          }
+        },
+        "nodes": { "$ref": "#/$defs/count" },
+        "edges": { "$ref": "#/$defs/count" },
+        "unresolved": { "$ref": "#/$defs/count" }
+      }
+    },
+    "repos": { "type": "array", "items": { "$ref": "#/$defs/repo" } },
+    "status": { "enum": ["violation", "unproven"] },
+    "enforce": { "enum": ["required", "advisory"] },
+    "state": { "enum": ["active", "accepted", "baselined"] }
+  }
+}

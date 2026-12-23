@@ -1446,7 +1446,7 @@ impl<'m> Ctx<'m> {
             g.coverage
                 .skipped
                 .entry(self.mods[m].path.clone())
-                .or_insert_with(|| "script syntax error".into());
+                .or_insert_with(|| super::skip::SCRIPT_SYNTAX.into());
         }
         let tracked: BTreeSet<&str> = paths.iter().map(String::as_str).collect();
         let scope = ImportScope {

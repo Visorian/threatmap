@@ -10,9 +10,10 @@
         default = pkgs.mkShell {
           packages = with pkgs; [ cargo rustc clippy rustfmt rust-analyzer llama-cpp-vulkan ];
         };
-        # The toolchain alone, for CI: the same cargo, rustc, clippy and rustfmt.
+        # For CI: the same cargo, rustc, clippy and rustfmt, and a JSON Schema validator for tests.
         ci = pkgs.mkShell {
           packages = with pkgs; [ cargo rustc clippy rustfmt ];
+          JSON_SCHEMA_PYTHON = "${pkgs.python3.withPackages (p: [ p.jsonschema ])}/bin/python3";
         };
       });
     };

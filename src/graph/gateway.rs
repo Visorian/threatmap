@@ -306,7 +306,7 @@ fn httproutes(g: &mut Graph, files: &BTreeMap<&str, &SourceFile>) -> Vec<Entry> 
         let Ok(docs) = json::parse_yaml(&f.text) else {
             g.coverage
                 .skipped
-                .insert(path.to_string(), "invalid HTTPRoute YAML".into());
+                .insert(path.to_string(), super::skip::HTTPROUTE_YAML.into());
             continue;
         };
         for doc in docs

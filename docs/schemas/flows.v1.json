@@ -1,0 +1,46 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://raw.githubusercontent.com/Visorian/threatmap/main/docs/schemas/flows.v1.json",
+  "title": "threatmap flows --json",
+  "type": "object",
+  "required": ["schema", "tool", "repos", "links"],
+  "properties": {
+    "schema": { "const": "threatmap.flows/v1" },
+    "tool": { "$ref": "common.v1.json#/$defs/tool" },
+    "repos": { "$ref": "common.v1.json#/$defs/repos" },
+    "links": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["depth", "from", "to", "kind", "rule", "detail", "cites"],
+        "properties": {
+          "depth": { "$ref": "common.v1.json#/$defs/count" },
+          "from": { "$ref": "#/$defs/node" },
+          "to": { "$ref": "#/$defs/node" },
+          "kind": { "type": "string" },
+          "rule": { "type": "string" },
+          "detail": { "type": "string" },
+          "cites": { "$ref": "common.v1.json#/$defs/cites" }
+        }
+      }
+    }
+  },
+  "$defs": {
+    "node": {
+      "type": "object",
+      "required": ["repo", "kind", "key", "service", "method", "path", "name", "blob", "rule", "cite"],
+      "properties": {
+        "repo": { "type": "string" },
+        "kind": { "type": "string" },
+        "key": { "type": "string" },
+        "service": { "type": ["string", "null"] },
+        "method": { "type": ["string", "null"] },
+        "path": { "type": ["string", "null"] },
+        "name": { "type": ["string", "null"] },
+        "blob": { "type": ["string", "null"] },
+        "rule": { "type": "string" },
+        "cite": { "$ref": "common.v1.json#/$defs/cite" }
+      }
+    }
+  }
+}

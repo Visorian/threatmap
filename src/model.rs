@@ -279,7 +279,8 @@ impl Section {
         self.fields.get("Status").is_some_and(|s| s == "retired")
     }
 
-    fn gaps(&self, today: &str, paths: Option<&BTreeSet<&str>>) -> Vec<String> {
+    /// `tracked` names a revision and holds its paths.
+    fn gaps(&self, today: &str, tracked: Option<(&str, &BTreeSet<&str>)>) -> Vec<String> {
         let mut gaps = Vec::new();
         let value = |key: &str| {
             self.fields
@@ -352,7 +353,7 @@ impl Section {
             }
         }
         if status != Some("retired")
-            && let Some(paths) = paths
+            && let Some((rev, paths)) = tracked
         {
             for (kind, globs) in [("Code", &self.code), ("Tests", &self.tests)] {
                 for pattern in globs {
@@ -363,7 +364,7 @@ impl Section {
                     };
                     if !matched {
                         gaps.push(format!(
-                            "{kind} mapping {pattern:?} matches no file at HEAD"
+                            "{kind} mapping {pattern:?} matches no file at {rev}"
                         ));
                     }
                 }
@@ -371,6 +372,83 @@ impl Section {
         }
         gaps
     }
+}
+
+/// A model's records and what they lack on a date.
+pub(crate) struct Review {
+    date: String,
+    sections: Vec<Section>,
+    pub(crate) gaps: Vec<String>,
+}
+
+impl Review {
+    /// Adds to the `gaps` found while reading `sections` those of each record, of its mappings
+    /// among the paths of the revision `tracked` names, and of the references in `rules`.
+    fn new<'a>(
+        sections: Vec<Section>,
+        mut gaps: Vec<String>,
+        tracked: Option<(&str, &BTreeSet<&str>)>,
+        rules: impl IntoIterator<Item = &'a checks::Rule>,
+    ) -> Self {
+        let date = date::today();
+        for section in &sections {
+            for gap in section.gaps(&date, tracked) {
+                gaps.push(format!(
+                    "{}:{} {} {gap}",
+                    section.source, section.line, section.id
+                ));
+            }
+        }
+        for rule in rules {
+            for id in rule.reference.iter().flat_map(|r| r.split(',')) {
+                let id = id.trim();
+                match sections.iter().find(|s| s.matches_ref(id)) {
+                    None => gaps.push(format!("{} references unknown section {id:?}", rule.at)),
+                    Some(s) if s.retired() => {
+                        gaps.push(format!("{} references retired section {id}", rule.at));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        Self {
+            date,
+            sections,
+            gaps,
+        }
+    }
+
+    /// The review of the model and the mapped paths at commit `sha`, which gaps call `rev`, or
+    /// none when the commit has no model.
+    pub(crate) fn at<'a>(
+        repo: &str,
+        (sha, rev): (&str, &str),
+        path: &str,
+        rules: impl IntoIterator<Item = &'a checks::Rule>,
+    ) -> Result<Option<Self>> {
+        let mut gaps = Vec::new();
+        let Some(sections) = directory::review_at(repo, sha, path, &mut gaps)? else {
+            return Ok(None);
+        };
+        let tree = tree(repo, sha)?;
+        let paths = tree.split_terminator('\0').collect();
+        Ok(Some(Self::new(sections, gaps, Some((rev, &paths)), rules)))
+    }
+
+    pub(crate) fn json(&self) -> serde_json::Value {
+        crate::report::document(
+            "model",
+            serde_json::json!({"date": self.date, "sections": self.sections, "gaps": self.gaps}),
+        )
+    }
+}
+
+/// The paths tracked at `rev`, each ended by a NUL.
+fn tree(repo: &str, rev: &str) -> Result<String> {
+    Ok(String::from_utf8(git_bytes(
+        repo,
+        &["ls-tree", "-r", "--full-tree", "-z", "--name-only", rev],
+    )?)?)
 }
 
 pub fn run(raw: &[String]) -> Result<ExitCode> {
@@ -384,58 +462,35 @@ pub fn run(raw: &[String]) -> Result<ExitCode> {
         .unwrap_or(DEFAULT);
     let mut gaps = Vec::new();
     let sections = directory::local(path, a.switch("sync"), &mut gaps)?;
-    let tree = a
-        .opt("repo")
-        .map(|repo| -> Result<_> {
-            Ok(String::from_utf8(git_bytes(
-                repo,
-                &["ls-tree", "-r", "--full-tree", "-z", "--name-only", "HEAD"],
-            )?)?)
-        })
-        .transpose()?;
+    let tree = a.opt("repo").map(|repo| tree(repo, "HEAD")).transpose()?;
     let paths = tree
         .as_ref()
         .map(|t| t.split_terminator('\0').collect::<BTreeSet<_>>());
-    let today = date::today();
-    for section in &sections {
-        for gap in section.gaps(&today, paths.as_ref()) {
-            gaps.push(format!(
-                "{}:{} {} {gap}",
-                section.source, section.line, section.id
-            ));
-        }
-    }
-    if let Some(file) = a.opt("checks") {
-        for rule in checks::load_file(file)?.rules {
-            if let Some(reference) = rule.reference {
-                for id in reference.split(',').map(str::trim) {
-                    match sections.iter().find(|s| s.matches_ref(id)) {
-                        None => gaps.push(format!("{} references unknown section {id:?}", rule.at)),
-                        Some(s) if s.retired() => {
-                            gaps.push(format!("{} references retired section {id}", rule.at))
-                        }
-                        _ => {}
-                    }
-                }
-            }
-        }
-    }
+    let checks = a
+        .opt("checks")
+        .map(checks::load_file)
+        .transpose()?
+        .unwrap_or_default();
+    let tracked = paths.as_ref().map(|paths| ("HEAD", paths));
+    let review = Review::new(sections, gaps, tracked, &checks.rules);
     if a.switch("json") {
-        println!(
-            "{}",
-            serde_json::json!({"date": today, "sections": sections, "gaps": gaps})
-        );
+        println!("{}", review.json());
     } else {
+        let Review {
+            date,
+            sections,
+            gaps,
+        } = &review;
         println!(
-            "{} section{}, {} review gap{} as of {today} UTC",
+            "{} section{}, {} review gap{} as of {date} UTC",
             sections.len(),
             if sections.len() == 1 { "" } else { "s" },
             gaps.len(),
             if gaps.len() == 1 { "" } else { "s" }
         );
-        for gap in &gaps {
+        for gap in gaps {
             println!("- {gap}");
         }
     }
-    Ok(ExitCode::from(u8::from(!gaps.is_empty())))
+    Ok(ExitCode::from(u8::from(!review.gaps.is_empty())))
 }

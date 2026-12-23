@@ -139,6 +139,7 @@ threatmap mcp --db ~/.local/share/threatmap/shop
 | Trace calls across repositories | [Interface graph](docs/interface-graph.md) · [Repository conventions](docs/conventions.md) · [Extraction rules](docs/extraction.md) |
 | Write and review decisions | [Start a model](docs/init.md) · [Model review](docs/model.md) · [Diagrams](docs/diagram.md) · [Threatmap's own model](docs/threat-model/README.md) |
 | Check a pull request | [Threat model impact](docs/impact.md) · [Repository checks](docs/checks.md) · [Evidence for exceptions](docs/evidence.md) · [CI pipelines](docs/ci.md) |
+| Read the results in another program | [Reports and JSON schemas](docs/report.md) |
 | Find code | [Code retrieval](docs/retrieval.md) · [MCP server](docs/mcp.md) |
 | Report a vulnerability | [Private reporting instructions](SECURITY.md) |
 

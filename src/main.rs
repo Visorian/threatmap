@@ -33,6 +33,7 @@ mod pack;
 mod queries;
 #[cfg(feature = "full")]
 mod replay;
+mod report;
 #[cfg(feature = "full")]
 mod search;
 #[cfg(feature = "full")]
@@ -55,8 +56,10 @@ const USAGE: &str = "usage:
   threatmap model [--threat-model <path>] [--sync] [--repo <checkout>] [--checks <file>] [--json]
   threatmap diagram --repo [<name>=]<checkout> [--base <rev>] [--head HEAD] [--threat-model <path>] --out <directory|file.svg|file.html> [--canvas <canvas.js>]
   threatmap impact --repo [<name>=]<checkout> --base <target> [--head HEAD] [--threat-model <path>] [--json] [--fail-on-new] [--strict]
+  threatmap report <--db|--repo|--graph ...> [--base <target> [--head HEAD]] [--threat-model <path>] [--checks <file>] [--graph-out <file>]   (one JSON report)
   threatmap evidence --repo [<name>=]<checkout>[@<rev>] ... [--checks <file>] [--accept <id>]   (digests of accept entries' evidence)
   threatmap <corpus|queries|embed|eval> --flag value ...   (benchmark harness)
+  threatmap --version
 Run `threatmap <command> --help` for a command's options.
 Exit status: 0 on success, 2 on any error. `flows --check` exits 1 for failing findings.
 With --fail-on-new, `diff` and `impact` exit 1 for new failing findings.
@@ -66,7 +69,7 @@ Use `impact --strict` to require complete inputs, clean checks and an unchanged 
 /// What `--help` adds in a build without the `full` feature.
 #[cfg(not(feature = "full"))]
 const SLIM: &str =
-    "This is the slim build: graph, flows, diff, init, model, diagram, impact and evidence with --repo and --graph. index, ask,
+    "This is the slim build: graph, flows, diff, init, model, diagram, impact, report and evidence with --repo and --graph. index, ask,
 mcp, replay, the benchmark commands and --db need the full build (threatmap-x86_64-linux).";
 
 fn main() -> ExitCode {
@@ -88,6 +91,10 @@ fn dispatch(args: &[String]) -> anyhow::Result<ExitCode> {
             println!("{USAGE}");
             #[cfg(not(feature = "full"))]
             println!("{SLIM}");
+            Ok(ExitCode::SUCCESS)
+        }
+        Some("--version" | "-V") => {
+            println!("threatmap {}", env!("CARGO_PKG_VERSION"));
             Ok(ExitCode::SUCCESS)
         }
         #[cfg(feature = "full")]
@@ -117,6 +124,7 @@ fn dispatch(args: &[String]) -> anyhow::Result<ExitCode> {
         Some("model") => model::run(rest),
         Some("diagram") => done(diagram::run(rest)),
         Some("impact") => diff::impact::run(rest),
+        Some("report") => done(report::run(rest)),
         Some("evidence") => evidence::run(rest),
         Some("graph") => done(checkout::graph_run(rest)),
         _ => anyhow::bail!(USAGE),

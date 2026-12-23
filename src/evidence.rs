@@ -164,6 +164,26 @@ pub fn current<'r>(repos: &'r [Repo], a: &Accept, e: &Evidence) -> Result<&'r Pi
     }
 }
 
+/// The evidence of accept entries that these `repos` cannot check at all, each with the reason: a
+/// saved graph holds no files, or the run does not load the repository.
+pub fn unavailable(repos: &[Repo], checks: &Checks) -> Vec<String> {
+    let first = repos.first().map(|r| r.name.as_str());
+    let digested = |name: &str| repos.iter().any(|r| r.name == name && r.evidence.is_some());
+    checks
+        .accepts
+        .iter()
+        .flat_map(|a| a.evidence.iter().map(move |e| (a, e)))
+        .filter(|(a, e)| !repo_of(a, e, first).is_some_and(digested))
+        .filter_map(|(a, e)| {
+            let why = current(repos, a, e).err()?;
+            Some(format!(
+                "accept entry `{}`: evidence `{}` {why}",
+                a.id, e.text
+            ))
+        })
+        .collect()
+}
+
 /// A digest as findings show it.
 fn short(d: &str) -> &str {
     d.get(..12).unwrap_or(d)

@@ -233,7 +233,8 @@ pub fn load(named: &[Named], mode: Load) -> Result<(Vec<Repo>, Checks)> {
     let mut repos = Vec::with_capacity(named.len());
     let mut pending = Vec::new();
     for (i, n) in named.iter().enumerate() {
-        let (revision, g, checks) = match &n.source {
+        let mut graph_sha256 = None;
+        let (revision, g, conventions, checks) = match &n.source {
             #[cfg(feature = "full")]
             Source::Db(dir) => {
                 let snap = Workspace::open(dir).open_current()?;
@@ -242,7 +243,13 @@ pub fn load(named: &[Named], mode: Load) -> Result<(Vec<Repo>, Checks)> {
                 } else {
                     None
                 };
-                (snap.meta.revision.clone(), snap.graph()?, checks)
+                let conventions = crate::flows::snapshot_conventions(&snap.meta);
+                (
+                    snap.meta.revision.clone(),
+                    snap.graph()?,
+                    conventions,
+                    checks,
+                )
             }
             Source::Repo {
                 checkout,
@@ -256,18 +263,23 @@ pub fn load(named: &[Named], mode: Load) -> Result<(Vec<Repo>, Checks)> {
                 } else {
                     None
                 };
+                let source = loaded.source.clone();
                 pending.push((i, checkout, loaded));
-                (sha, Graph::default(), checks)
+                (sha, Graph::default(), source, checks)
             }
             Source::Graph(file) => {
                 let (h, g) = read(file)?;
-                (h.revision, g, None)
+                graph_sha256 = Some(h.sha256);
+                let conventions = crate::conventions::described(&h.conventions_source);
+                (h.revision, g, conventions, None)
             }
         };
         repos.push(Repo {
             name: n.name.clone(),
             revision,
             g,
+            conventions,
+            graph_sha256,
             checks,
             evidence: None,
         });
@@ -324,6 +336,11 @@ pub struct Header {
     pub repo: String,
     pub revision: String,
     rules: String,
+    #[serde(default)]
+    conventions_source: String,
+    /// The SHA-256 of the whole file, set once it is read.
+    #[serde(skip)]
+    sha256: String,
     coverage: graph::Coverage,
     /// Lines of each kind the file holds, so a truncated file is refused.
     nodes: usize,
@@ -420,14 +437,15 @@ fn header_of(path: &Path, line: &str) -> Result<Header> {
 
 /// Reads a graph file.
 pub fn read(path: &Path) -> Result<(Header, Graph)> {
-    let f = std::fs::File::open(path).with_context(|| format!("open {}", path.display()))?;
-    let mut lines = BufReader::new(f).lines();
+    let bytes = std::fs::read(path).with_context(|| format!("open {}", path.display()))?;
+    let mut lines = bytes.lines();
     let first = lines
         .next()
         .transpose()
         .with_context(|| format!("read {}", path.display()))?
         .unwrap_or_default();
-    let header = header_of(path, &first)?;
+    let mut header = header_of(path, &first)?;
+    header.sha256 = crate::util::sha256(&bytes);
     let (mut nodes, mut edges, mut unresolved) = (Vec::new(), Vec::new(), Vec::new());
     let mut keys: HashMap<String, usize> = HashMap::new();
     for (i, l) in lines.enumerate() {
@@ -568,7 +586,7 @@ pub fn write(
     path: &Path,
     repo: &str,
     revision: &str,
-    conventions: &crate::conventions::Loaded,
+    conventions: &Option<(String, String)>,
     g: &Graph,
 ) -> Result<()> {
     let name = path
@@ -593,7 +611,7 @@ fn write_to(
     path: &Path,
     repo: &str,
     revision: &str,
-    conventions: &crate::conventions::Loaded,
+    conventions: &Option<(String, String)>,
     g: &Graph,
 ) -> Result<()> {
     let f =
@@ -604,10 +622,11 @@ fn write_to(
         &json!({
             "type": "graph",
             "format": FORMAT,
+            "tool": crate::report::tool(),
             "repo": repo,
             "revision": revision,
-            "conventions": conventions.source.as_ref().map(|(_, blob)| blob),
-            "conventions_source": conventions.describe(),
+            "conventions": conventions.as_ref().map(|(_, blob)| blob),
+            "conventions_source": crate::conventions::describe(conventions),
             "rules": graph::DESCRIPTION,
             "format_id": format_id(),
             "coverage": g.coverage,
