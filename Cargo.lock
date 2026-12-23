@@ -2965,7 +2965,7 @@ dependencies = [
 
 [[package]]
 name = "threatmap"
-version = "0.6.1"
+version = "0.7.0"
 dependencies = [
  "anyhow",
  "flate2",
