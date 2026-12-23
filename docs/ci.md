@@ -6,16 +6,17 @@ Interface checks run directly on Git checkouts and portable graph files without 
 
 GitHub releases attach two Linux x86_64 binaries built on Ubuntu 22.04, each with a `.sha256` file. Both require glibc 2.34 or newer (Ubuntu 22.04, Debian 12, RHEL 9, and later).
 
-- **`threatmap-ci-x86_64-linux`** is the slim CI build, roughly one-fifth the size of the full binary. Version 0.6.1 includes `graph`, `flows`, `diff`, `init`, `model`, `diagram`, `impact` and `evidence`. Later builds add `report`. Check your pinned release with `threatmap --version` and its commands with `threatmap --help`. Unsupported commands (`index`, `ask`, `mcp`, `replay`, benchmark commands) and `--db` exit `2` with a message naming the full build.
+- **`threatmap-ci-x86_64-linux`** is the slim CI build. Version 0.7.0 includes `graph`, `flows`, `diff`, `init`, `model`, `diagram`, `impact`, `report` and `evidence`. Check your pinned release with `threatmap --version` and its commands with `threatmap --help`. Unsupported commands (`index`, `ask`, `mcp`, `replay`, benchmark commands) and `--db` exit `2` with a message naming the full build.
 - **`threatmap-x86_64-linux`** is the full build with every command.
 
 To build from source, run `cargo build --release` for the full binary or `cargo build --release --no-default-features` for the slim binary.
 
-### Upgrade to 0.6.1
+### Upgrade to 0.7.0
 
-The project name changed in 0.6.1. Update the command, release repository and binary names in your scripts. Rename the conventions and checks files to `.threatmap.toml` and `.threatmap-checks.toml` before running checks. Earlier names no longer load automatically.
+1. The graph rules changed, and `threatmap graph --format-id` now prints `2-5f855ee4fd3fc165`. Rebuild indexes and saved graphs, and [republish portable graphs](#upgrading-across-format-changes) before you upgrade their consumers.
+2. [`callers:` evidence](evidence.md) digests can change for calls whose arguments hold tagged templates with escapes, JSX, classes or immediately invoked functions. An accept entry with a changed digest lapses, and its findings become active again. Review the affected callers, run `threatmap evidence --repo .` and paste the new digests into `.threatmap-checks.toml`.
 
-In model pages, change the existing generated block markers to `<!-- threatmap:start -->` and `<!-- threatmap:end -->` before running `threatmap model --repo . --sync`. Commit these changes before comparing revisions. Rebuild indexes and [republish portable graphs](#upgrading-across-format-changes) because the graph format ID changed.
+When you upgrade from a release before 0.6.1, also apply the project's new name. Update the command, release repository and binary names in your scripts, and rename the conventions and checks files to `.threatmap.toml` and `.threatmap-checks.toml`. In model pages, change the generated block markers to `<!-- threatmap:start -->` and `<!-- threatmap:end -->`, then run `threatmap model --repo . --sync`. Commit these changes before comparing revisions.
 
 ## Pull request checks and interface diff
 
@@ -36,7 +37,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     env:
-      THREATMAP_VERSION: v0.6.1
+      THREATMAP_VERSION: v0.7.0
       HEAD: ${{ github.sha }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -84,7 +85,7 @@ jobs:
 - Protect the policy, conventions, model and workflow with required reviews. Keep the binary and any external policy inputs under trusted control. Use a separate `flows --check` run when validating a proposed policy itself.
 - The example needs credentials for private artifacts. Fork PRs lack those secrets. Supply a trusted public graph or arrange a separate trusted scan of the Git objects for those PRs. Keep missing inputs blocking. Never execute PR code in a job with privileged credentials.
 - `diff --fail-on-new` compares findings under one policy. To use a persistent baseline, pass a trusted, previously reviewed report to `flows --check --baseline`.
-- On builds with [strict impact](impact.md#gate-a-pull-request), use `impact --strict --json` in place of the diff command to obtain checks, changed interfaces and model mappings in one pass. Preserve its exit code and store the JSON as a restricted artifact. Use the original PR revisions and fetch their histories as described below.
+- Use [`impact --strict --json`](impact.md#gate-a-pull-request) in place of the diff command to obtain checks, changed interfaces and model mappings in one pass. Preserve its exit code and store the JSON as a restricted artifact. Use the original PR revisions and fetch their histories as described below.
 
 ## Threat model review
 
@@ -93,6 +94,29 @@ Run `threatmap model --repo .` on a checked-out revision to check `docs/threat-m
 For [`threatmap impact`](impact.md), fetch the target tip, the PR head, and enough of both histories to reach their merge base. Pass the original PR head and target SHAs. The merge commit and its first parent used above describe a different comparison.
 
 To share a review, export a [standalone HTML diagram](diagram.md) with the merge base and PR head. Use a trusted copy of diagram-canvas 1.8.0. The viewer embeds repository paths and design decisions. Restrict the artifact to readers of the repository.
+
+### Write a single report
+
+[`threatmap report`](report.md) writes the checks, the interface diff, the model review and the strict impact verdict to one JSON file. In a separate pull request job, install Threatmap and fetch the `billing` graph as above, but check out the PR head with its full history:
+
+```yaml
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      # Install threatmap and fetch the billing graph as in the workflow above.
+      - name: Write the report
+        env:
+          TARGET: ${{ github.event.pull_request.base.sha }}
+          HEAD: ${{ github.event.pull_request.head.sha }}
+        run: |
+          threatmap report --repo shop=. --base "$TARGET" --head "$HEAD" \
+            --graph "billing=$RUNNER_TEMP/billing.graph" > "$RUNNER_TEMP/report.json"
+          jq -r '.impact.gate.verdict' "$RUNNER_TEMP/report.json"
+```
+
+`report` exits `0` whatever it finds and `2` on an error, so this job does not block a merge on findings. Read [the verdict](impact.md#gate-a-pull-request) and `gaps` from the document, or keep `diff --fail-on-new` as the gate. Store the report as a restricted artifact.
 
 ## Publishing a graph for other repositories
 

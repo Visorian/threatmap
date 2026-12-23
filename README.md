@@ -26,7 +26,7 @@ threatmap model --repo . --threat-model examples/box_office/threat-model
 
 The last command checks the four decisions in the [box office example](#can-a-ticket-be-used-twice). It flags incomplete records and overdue reviews.
 
-For Linux x86_64 with glibc 2.34 or newer, [download the slim or full binary][release]. Verify its SHA-256 checksum and install it as `threatmap` on your `PATH`. **Release `v0.6.1` predates `--strict`.** Use the source build above for strict CI checks.
+For Linux x86_64 with glibc 2.34 or newer, [download the slim or full binary][release]. Verify its SHA-256 checksum and install it as `threatmap` on your `PATH`. Strict CI checks need `v0.7.0` or newer.
 
 ## Check a boundary
 
