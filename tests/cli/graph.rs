@@ -570,14 +570,63 @@ fn dapr_invocation_urls_can_be_local_or_imported_constants() {
         imported,
         "import { orderUrl } from '../lib/urls'\nexport default defineEventHandler(() => fetch(orderUrl))\n",
     );
+    let split = "services/gateway/routes/split.get.ts";
+    write(
+        &repo,
+        split,
+        "const base = 'http://localhost:3500/v1.0/invoke'
+fetch('/v1.0/invoker/status')
+export default defineEventHandler(() => fetch(`${base}/orders/method/order/42`))
+",
+    );
     commit_all(&repo, "request local and imported Dapr URLs");
     let g = Lines::of(&repo);
-    for (file, line) in [(local, 4), (imported, 2)] {
+    for (file, line) in [(local, 4), (imported, 2), (split, 3)] {
         let calls = g.edges("invoke.dapr-url", file);
         assert_eq!(calls.len(), 1, "{file}: {calls:?}");
         assert_eq!(calls[0]["dst"], route(ORDER_GET));
         assert_eq!(calls[0]["lines"], serde_json::json!([line, line]));
         assert!(!g.unresolved.iter().any(|u| u["file"] == file));
+    }
+}
+
+#[test]
+fn dapr_headers_can_come_from_an_import_cycle() {
+    let tmp = TempDir::new("graph-dapr-headers");
+    let repo = tmp.path("shop");
+    platform(&repo);
+    write(
+        &repo,
+        "services/gateway/lib/headers.ts",
+        "import './options'\nexport const ordersHeaders = { 'dapr-app-id': 'orders' }\n",
+    );
+    write(
+        &repo,
+        "services/gateway/lib/options.ts",
+        "import { ordersHeaders } from './headers'\nexport function options() { return { headers: ordersHeaders } }\n",
+    );
+    let direct = "services/gateway/routes/headers.get.ts";
+    let indirect = "services/gateway/routes/options.get.ts";
+    write(
+        &repo,
+        direct,
+        "import { ordersHeaders } from '../lib/headers'
+export default defineEventHandler(() => $fetch('/order/42', { headers: ordersHeaders }))
+",
+    );
+    write(
+        &repo,
+        indirect,
+        "import { options } from '../lib/options'
+export default defineEventHandler(() => $fetch('/order/43', { ...options() }))
+",
+    );
+    commit_all(&repo, "request with imported Dapr headers");
+    let g = Lines::of(&repo);
+    for file in [direct, indirect] {
+        let calls = g.edges("invoke.dapr-header", file);
+        assert_eq!(calls.len(), 1, "{file}: {calls:?}");
+        assert_eq!(calls[0]["dst"], route(ORDER_GET));
     }
 }
 

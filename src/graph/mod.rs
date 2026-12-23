@@ -26,7 +26,7 @@ use tree_sitter::{Language, Parser, Tree};
 
 /// Rules and what they extract; recorded in the snapshot with the graph, beside the conventions
 /// they were given.
-pub const DESCRIPTION: &str = "interface graph v13 (input coverage, requested route identity, Dapr option sites, gateway matches and filters, resolved scopes, Go package scopes; calls matched as h3/radix3 route; repository conventions \
+pub const DESCRIPTION: &str = "interface graph v14 (input coverage, requested route identity, Dapr options and imported URLs and headers, gateway matches and filters, resolved scopes, Go package scopes; calls matched as h3/radix3 route; repository conventions \
 from .threatmap.toml; unresolved sites with their enclosing function and candidate routes, an \
 invocation whose app id is not a literal with those its path reaches in any service): route.nitro, route.reexport, invoke.client, invoke.dapr-header, invoke.dapr-url, \
 invoke.wrapper (up to three hops), http.client, operation.define, operation.route, acl.callers, keys.trust, \
@@ -867,7 +867,7 @@ pub fn references(
         threads,
         Some((paths, beyond.tsconfigs)),
     );
-    cx.read_imports(&mut Graph::default(), paths, threads);
+    cx.read_imports(&mut Graph::default(), paths);
     cx.references(callers, grep)
 }
 
@@ -899,7 +899,7 @@ pub fn extract(
     let packages = config::packages(paths, &by_path, conv, &mut g.coverage);
     let mods = ts::modules(&files);
     let mut cx = ts::Ctx::new(&packages, &mods, conv, threads, None);
-    cx.read_imports(&mut g, paths, threads);
+    cx.read_imports(&mut g, paths);
     cx.route_nodes(&mut g, paths);
     cx.reexports(&mut g);
     cx.defined_operations(&mut g);

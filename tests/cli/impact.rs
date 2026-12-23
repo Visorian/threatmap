@@ -404,6 +404,34 @@ fn strict_shop(repo: &Path) {
 }
 
 #[test]
+fn strict_impact_blocks_a_dapr_url_rebound_in_another_module() {
+    let tmp = TempDir::new("impact-dapr-import");
+    let repo = tmp.path("shop");
+    strict_shop(&repo);
+    write(
+        &repo,
+        "services/plaza/lib/urls.ts",
+        "export const endpoint = '/v1.0/invoke/vault/method/secret'\n",
+    );
+    write(
+        &repo,
+        "services/plaza/lib/settings.ts",
+        "import { endpoint } from './urls'\nexport const secretUrl = endpoint\n",
+    );
+    let base = commit_all(&repo, "define the URL");
+    write(
+        &repo,
+        "services/plaza/routes/home.get.ts",
+        "import { secretUrl } from '../lib/settings'\nexport default defineEventHandler(() => fetch(secretUrl))\n",
+    );
+    let head = commit_all(&repo, "request the secret");
+    let blocked = strict(&repo, &base, &head, 1);
+    assert_eq!(blocked["gate"]["verdict"], "fail", "{blocked}");
+    assert_eq!(blocked["newFindings"], 1, "{blocked}");
+    assert_eq!(blocked["checks"]["unresolved"]["count"], 0, "{blocked}");
+}
+
+#[test]
 fn strict_impact_detects_a_change_in_dapr_client_options() {
     let tmp = TempDir::new("impact-dapr");
     let repo = tmp.path("shop");
