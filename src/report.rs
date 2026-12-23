@@ -2,12 +2,13 @@
 //! for a whole run. The report adds no rules: each part is the output of the command that owns it.
 
 use crate::checks::Checks;
+use crate::files::Files;
 use crate::flows::{Repo, World, parse_db};
 use crate::graph::skip;
 use crate::model::{Review, Selection};
 use crate::sources::{self, Load, Source, split_rev};
 use crate::util::{Args, Spec};
-use crate::{checkout, diff, evidence};
+use crate::{diff, evidence};
 use anyhow::{Result, ensure};
 use serde_json::{Value, json};
 use std::path::Path;
@@ -35,20 +36,22 @@ const SPEC: Spec = Spec {
        threatmap report --repo [<name>=]<checkout> --base <target> [--head HEAD]
                         [--db|--graph [<name>=]<value> ...] [the options above]
   Prints one JSON document with the inputs and their digests, the coverage, the findings of
-  `flows --check` and the review of the threat model. Repositories are --repo, --db and --graph
-  values as in `flows`. The model comes from the first --repo, at the revision it names, by its
-  repository-relative path (default docs/threat-model). Working files are not read, unless
+  `flows --check` and the review of the threat model. Repositories are --repo, --archive,
+  --tree, --db and --graph values as in `flows`. The model comes from the first of them that has
+  files, --repo, --archive or --tree, at the revision it names, by its repository-relative path (default docs/threat-model). Working files are not read, unless
   --external-model names a local Markdown or .json model.
   With --base it holds what `impact --strict --json` prints: the diff between the merge base and
   head, the checks at head, the impact and the gate verdict. The checks and the model come from
   the target.
   `gaps` lists what the report could not cover, such as a missing model or skipped files.
-  --graph-out also writes the graph of the first --repo, at head with --base, as `graph --out`
+  --graph-out also writes the graph of that repository, at head with --base, as `graph --out`
   does.
   Exits 0 when it wrote the report, whatever it found, and 2 on any error.",
     options: &[
         "db",
         "repo",
+        "archive",
+        "tree",
         "graph",
         "base",
         "head",
@@ -58,7 +61,7 @@ const SPEC: Spec = Spec {
         "checks",
         "graph-out",
     ],
-    switches: &[],
+    switches: &["strip-root"],
     positional: 0,
 };
 
@@ -69,9 +72,9 @@ struct Parts {
     gaps: Vec<Value>,
 }
 
-/// Where the model is read: a checkout, the commit, and the revision as it was given.
+/// Where the model is read: the files, the commit, and the revision as it was given.
 struct Subject<'a> {
-    checkout: &'a str,
+    files: &'a Files,
     name: &'a str,
     sha: &'a str,
     rev: &'a str,
@@ -102,6 +105,7 @@ impl Parts {
                 "name": r.name,
                 "at": at,
                 "revision": r.revision,
+                "revision_source": r.revision_source,
                 "conventions": r.conventions.as_ref()
                     .map(|(source, blob)| json!({"source": source, "blob": blob})),
                 "graph_sha256": r.graph_sha256,
@@ -142,7 +146,7 @@ impl Parts {
                     "path": path,
                     "repo": s.name,
                     "revision": s.sha,
-                    "object": object(s, path),
+                    "object": s.files.object(s.sha, path).ok().flatten(),
                 })
             }),
             Selection::External(_) => None,
@@ -174,21 +178,21 @@ impl Parts {
                 if subject.is_none() {
                     self.gap(
                         "mappings_unchecked",
-                        "no --repo: a saved graph does not hold the paths the model maps",
+                        "no --repo, --archive or --tree: a saved graph does not hold the paths the model maps",
                     );
                 }
-                let commit = subject.map(|s| (s.checkout, s.sha, s.rev));
+                let commit = subject.map(|s| (s.files, s.sha, s.rev));
                 return Review::external(local, commit, rules).map(Some);
             }
         };
         let Some(s) = subject else {
             self.gap(
                 "model_unavailable",
-                "no --repo: a saved graph holds neither a model nor the paths it maps",
+                "no --repo, --archive or --tree: a saved graph holds neither a model nor the paths it maps",
             );
             return Ok(None);
         };
-        match Review::at(s.checkout, (s.sha, s.rev), path, rules) {
+        match Review::at(s.files, (s.sha, s.rev), path, rules) {
             Ok(Some(review)) => return Ok(Some(review)),
             Ok(None) => self.gap(
                 "model_missing",
@@ -210,28 +214,29 @@ impl Parts {
     }
 }
 
-/// The Git object ID of the model's file or directory.
-fn object(s: &Subject, path: &str) -> Option<String> {
-    let spec = format!("{}:{path}", s.sha);
-    let id = checkout::git_bytes(s.checkout, &["rev-parse", "--verify", "--quiet", &spec]).ok()?;
-    Some(String::from_utf8_lossy(&id).trim().to_string())
-}
-
 pub fn run(raw: &[String]) -> Result<()> {
     let Some(a) = Args::parse(raw, &SPEC)? else {
         return Ok(());
     };
     let model = Selection::parse(&a)?;
     let graph_out = |r: &Repo| match a.opt("graph-out") {
-        Some(out) => sources::write(Path::new(out), &r.name, &r.revision, &r.conventions, &r.g),
+        Some(out) => {
+            let revision = (&r.revision[..], r.revision_source);
+            sources::write(Path::new(out), &r.name, revision, &r.conventions, &r.g)
+        }
         None => Ok(()),
     };
     let mut parts = Parts::default();
     if let Some(target) = a.opt("base") {
+        ensure!(
+            a.ordered(&["archive", "tree"]).is_empty(),
+            "--base compares revisions of a --repo; --archive and --tree hold one commit"
+        );
         let c = diff::compare(&a, true)?;
         let head = &c.head.repos[0];
+        let files = Files::git(split_rev(parse_db(a.req("repo")?).1).0);
         let subject = Subject {
-            checkout: split_rev(parse_db(a.req("repo")?).1).0,
+            files: &files,
             name: &head.name,
             sha: &c.target,
             rev: target,
@@ -256,19 +261,19 @@ pub fn run(raw: &[String]) -> Result<()> {
         );
         let named = sources::parse(&a)?;
         let first = named.iter().enumerate().find_map(|(i, n)| match &n.source {
-            Source::Repo { checkout, rev, .. } => Some((i, checkout, rev)),
+            Source::Repo { files, rev, .. } => Some((i, files, rev)),
             _ => None,
         });
         ensure!(
             first.is_some() || a.opt("graph-out").is_none(),
-            "--graph-out writes the graph of a --repo, and this run has none"
+            "--graph-out writes the graph of a --repo, --archive or --tree, and this run has none"
         );
         let file = a.opt("checks");
         let (repos, checks) = sources::load(&named, Load::Check { file })?;
         let w = World::new(repos);
         let findings = w.consistency(&checks)?;
-        let subject = first.map(|(i, checkout, rev)| Subject {
-            checkout,
+        let subject = first.map(|(i, files, rev)| Subject {
+            files,
             name: &w.repos[i].name,
             sha: &w.repos[i].revision,
             rev,

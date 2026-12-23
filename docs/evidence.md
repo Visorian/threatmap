@@ -83,7 +83,7 @@ Pin affected files directly with `file:` when any of these apply.
 
 ## Evaluation and sources
 
-Digests require Git blobs and syntax trees, so only `--repo` sources compute them. `--db` workspaces and `--graph` files store no blobs or ASTs, so accept entries with `evidence` fail closed against them and report that evidence cannot be checked there.
+Digests require Git blobs and syntax trees, so only `--repo`, `--archive` and `--tree` sources compute them. `--db` workspaces and `--graph` files store no blobs or ASTs, so accept entries with `evidence` fail closed against them and report that evidence cannot be checked there.
 
 When a digest differs or a selector matches nothing at the checked revision, the accept entry holds no findings. Every finding it names stays `active`, reports which evidence changed under `not_accepted` (in text output, `not accepted (...)`), and fails as unaccepted. The entry still counts its named findings, so it is not marked stale. `--baseline` never masks a finding that the baseline listed as accepted, so neither a lapsed entry nor a deleted one falls back into the baseline.
 
@@ -91,7 +91,7 @@ When a digest differs or a selector matches nothing at the checked revision, the
 
 ## Generating digests
 
-`threatmap evidence` computes the current digests for every `[[accept]]` entry that carries `evidence`, or for one entry selected with `--accept <id>`. It accepts `--repo`, `--conventions`, and `--checks` like `flows --check`.
+`threatmap evidence` computes the current digests for every `[[accept]]` entry that carries `evidence`, or for one entry selected with `--accept <id>`. It accepts `--repo`, `--archive`, `--tree`, `--conventions`, and `--checks` like `flows --check`.
 
 Write the desired selectors with empty string values in `.threatmap-checks.toml`, run `threatmap evidence`, and paste the printed `evidence = { ... }` line back into the entry:
 

@@ -11,11 +11,14 @@ include = ["src/**", "tests/**", "examples/box_office/**", "docs/**", "LICENSE",
 
 [dependencies]
 anyhow = "1.0.105"
+flate2 = { version = "1.1.11", default-features = false, features = ["rust_backend"] }
 pollster = { version = "1", optional = true }
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls"], optional = true }
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
+sha1 = { version = "0.11.0", default-features = false }
 sha2 = "0.11.3"
+tar = { version = "0.4.47", default-features = false }
 tiktoken-rs = { version = "0.12", optional = true }
 toml = { version = "1.2.3", default-features = false, features = ["std", "serde", "parse"] }
 turso = { version = "0.8", default-features = false, optional = true }

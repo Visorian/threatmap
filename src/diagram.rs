@@ -2,6 +2,7 @@
 //! gateway exposures and shared modules. An allowance alone never creates a connection.
 use crate::checks::{self, Class, Zone, zone_of};
 use crate::conventions::glob;
+use crate::files::Files;
 use crate::flows::{Item, World, parse_db};
 use crate::graph::Cite;
 use crate::model::{self, Section, Selection};
@@ -70,18 +71,19 @@ pub fn run(raw: &[String]) -> Result<()> {
         rev.is_none() || a.opt("head").is_none(),
         "use either @rev or --head"
     );
+    let files = Files::git(checkout);
     let model = Selection::parse(&a)?;
     let filtered = a.opt("from").is_some() || a.opt("to").is_some();
     let read = |rev: &str| -> Result<Revision> {
-        let sha = crate::checkout::resolve(checkout, rev)?;
+        let sha = files.resolve(rev)?;
         let conventions = a.opt("conventions");
         let named = Named {
             name: match name {
                 Some(n) => n.into(),
-                None => sources::checkout_default_name(checkout, &sha, conventions)?,
+                None => sources::default_name(&files, &sha, conventions)?,
             },
             source: Source::Repo {
-                checkout: checkout.into(),
+                files: Files::git(checkout),
                 rev: sha.clone(),
                 conventions: conventions.map(str::to_owned),
             },
@@ -93,7 +95,7 @@ pub fn run(raw: &[String]) -> Result<()> {
             },
         )?;
         let sections = model
-            .sections(checkout, &sha)
+            .sections(&files, &sha)
             .with_context(|| format!("{} at {rev}", model.path()))?
             .unwrap_or_default();
         Ok(Revision {

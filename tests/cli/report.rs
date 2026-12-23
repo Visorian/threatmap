@@ -392,6 +392,8 @@ fn a_comparison_report_holds_strict_impact_and_builds_each_graph_once() {
             l.split_once("ls-tree -r -l -z --full-tree ")
                 .map(|(_, sha)| sha)
         })
+        // The model is listed by its path.
+        .filter(|sha| !sha.contains(" -- "))
         .collect();
     built.sort_unstable();
     let mut needed = vec![fork.as_str(), head.as_str()];

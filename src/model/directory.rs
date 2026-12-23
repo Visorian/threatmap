@@ -1,7 +1,7 @@
 //! A model is an index and one decision per file. Never follow links or read
 //! working files when the caller asks about a particular revision.
 use super::{Local, Model, Origin, Section, document, parse, views};
-use crate::checkout::{self, Blob};
+use crate::files::Files;
 use crate::util;
 use anyhow::{Context, Result, bail, ensure};
 use std::collections::{BTreeMap, BTreeSet};
@@ -136,18 +136,18 @@ pub(crate) fn render_directory(files: &Pages) -> Result<Pages> {
     render(files, &directory(DEFAULT, files, &mut Vec::new())?.sections)
 }
 
-pub(crate) fn at(repo: &str, rev: &str, path: &str) -> Result<Option<Vec<Section>>> {
-    Ok(read_at(repo, rev, path, &mut Vec::new())?.map(|(model, _)| model.sections))
+pub(crate) fn at(files: &Files, rev: &str, path: &str) -> Result<Option<Vec<Section>>> {
+    Ok(read_at(files, rev, path, &mut Vec::new())?.map(|(model, _)| model.sections))
 }
 
 /// The model at `rev`, with the gaps [`local`] finds in a directory of working files.
 pub(super) fn review_at(
-    repo: &str,
+    files: &Files,
     rev: &str,
     path: &str,
     gaps: &mut Vec<String>,
 ) -> Result<Option<Model>> {
-    let Some((model, pages)) = read_at(repo, rev, path, gaps)? else {
+    let Some((model, pages)) = read_at(files, rev, path, gaps)? else {
         return Ok(None);
     };
     if !pages.is_empty() {
@@ -158,66 +158,41 @@ pub(super) fn review_at(
     Ok(Some(model))
 }
 
-/// Fetch the model in two Git processes regardless of the number of decisions.
+/// Fetch the model in one listing and one batch regardless of the number of decisions.
 /// Bound the batch *before* allocating the blob contents. A single file has no pages.
 fn read_at(
-    repo: &str,
+    files: &Files,
     rev: &str,
     path: &str,
     gaps: &mut Vec<String>,
 ) -> Result<Option<(Model, Pages)>> {
     validate_path(path)?;
-    let listed = checkout::git_bytes(
-        repo,
-        &[
-            "--literal-pathspecs",
-            "ls-tree",
-            "-rlz",
-            "--full-tree",
-            rev,
-            "--",
-            path,
-        ],
-    )?;
-    let entries = std::str::from_utf8(&listed).context("invalid model filename")?;
-    let mut blobs = Vec::new();
+    let listed = files.list(rev, &[path])?;
+    let mut names = Vec::new();
+    let mut oids = Vec::new();
     let mut total = 0;
-    for row in entries.split_terminator('\0') {
-        let (header, name) = row.split_once('\t').context("invalid Git tree entry")?;
-        let mut parts = header.split_whitespace();
-        ensure!(
-            matches!(parts.next(), Some("100644" | "100755")) && parts.next() == Some("blob"),
-            "expected a regular file at {name}"
-        );
-        let oid = parts.next().context("missing model object ID")?;
-        let size = parts.next().context("missing model size")?.parse::<u64>()?;
+    for file in listed.iter() {
+        let name = std::str::from_utf8(&file.path).context("invalid model filename")?;
+        ensure!(file.regular(), "expected a regular file at {name}");
         if name == path && document::is_json(path) {
-            document::bounded(path, size)?;
+            document::bounded(path, file.size)?;
         } else {
-            budget(name, size, blobs.len(), &mut total)?;
+            budget(name, file.size, names.len(), &mut total)?;
         }
-        blobs.push(Blob {
-            path: name.to_owned(),
-            oid: oid.to_owned(),
-            #[cfg(feature = "full")]
-            indexed: false,
-            read: true,
-        });
+        names.push(name);
+        oids.push(file.oid.as_str());
     }
-    if blobs.is_empty() {
+    if names.is_empty() {
         return Ok(None);
     }
     let mut pages = Pages::new();
     let prefix = format!("{path}/");
-    for (blob, bytes) in blobs.iter().zip(checkout::read_blobs(repo, &blobs)?) {
-        let text = String::from_utf8(bytes).with_context(|| format!("{} at {rev}", blob.path))?;
-        if blob.path == path {
+    for (name, bytes) in names.into_iter().zip(files.read(&oids)?) {
+        let text = String::from_utf8(bytes).with_context(|| format!("{name} at {rev}"))?;
+        if name == path {
             return Ok(Some((file(path, &text, gaps)?, Pages::new())));
         }
-        let name = blob
-            .path
-            .strip_prefix(&prefix)
-            .context("file outside model")?;
+        let name = name.strip_prefix(&prefix).context("file outside model")?;
         pages.insert(name.to_owned(), text);
     }
     Ok(Some((directory(path, &pages, gaps)?, pages)))

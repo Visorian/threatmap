@@ -1,13 +1,15 @@
 //! Where the interface graphs of `flows` and `diff` come from: an index workspace (`--db`), a
-//! revision of a checkout read from its Git blobs (`--repo`), or a portable graph file another
+//! revision's files, read from a checkout's Git blobs (`--repo`) or without Git from an archive
+//! (`--archive`) or a directory (`--tree`), or a portable graph file another
 //! pipeline published (`--graph`), which `graph --out` writes.
 //!
 //! A graph file is JSON lines: a header naming the format, the repository, the full revision,
 //! the conventions' blob id and the extraction rules, then the node, edge and unresolved lines
 //! `threatmap graph` prints. Edges name their nodes by key, which is unique within a graph.
 
-use crate::checkout::{GraphFiles, graph_with, resolve};
+use crate::checkout::{GraphFiles, graph_with};
 use crate::checks::Checks;
+use crate::files::{Export, Files, RevisionSource};
 #[cfg(feature = "full")]
 use crate::flows::workspace_name;
 use crate::flows::{Repo, checkout_name, parse_db};
@@ -15,7 +17,7 @@ use crate::graph::{self, Cite, Edge, Graph, Node, Unresolved};
 #[cfg(feature = "full")]
 use crate::snapshot::Workspace;
 use crate::util::Args;
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 use serde::Deserialize;
 use serde_json::json;
 use std::collections::HashMap;
@@ -43,9 +45,9 @@ pub fn threads() -> usize {
 pub enum Source {
     #[cfg(feature = "full")]
     Db(PathBuf),
-    /// A revision of a checkout, with the conventions file that replaces the one it carries.
+    /// The files of a revision, with the conventions file that replaces the one it carries.
     Repo {
-        checkout: String,
+        files: Files,
         rev: String,
         conventions: Option<String>,
     },
@@ -84,39 +86,79 @@ pub fn repo_name(checkout: &str) -> String {
     checkout_name(&p)
 }
 
-/// The name of a revision of a checkout read with `conventions`: the `name` of the conventions
-/// (the file, else the one the revision carries), else the checkout's directory name.
-pub fn checkout_default_name(
-    checkout: &str,
-    rev: &str,
-    conventions: Option<&str>,
-) -> Result<String> {
-    let sha = resolve(checkout, rev)?;
-    let loaded = crate::conventions::load(checkout, &sha, conventions)?;
-    Ok(loaded.conv.name.unwrap_or_else(|| repo_name(checkout)))
+/// The name of a revision read with `conventions`: the `name` of the conventions (the file, else
+/// the one the revision carries), else that of its checkout, directory or archive.
+pub fn default_name(files: &Files, rev: &str, conventions: Option<&str>) -> Result<String> {
+    let sha = files.resolve(rev)?;
+    let loaded = crate::conventions::load(files, &sha, conventions)?;
+    Ok(loaded.conv.name.unwrap_or_else(|| files.default_name()))
 }
 
-/// The `--db`, `--repo` and `--graph` values in command-line order, each named by its `name=`,
+/// The options that name the files of a revision.
+pub const FILES: [&str; 3] = ["repo", "archive", "tree"];
+
+/// The files the value of one of [`FILES`] names, and their revision.
+fn open(a: &Args, opt: &str, value: &str) -> Result<(Files, String)> {
+    let export = match opt {
+        "archive" => Export::archive(value, a.switch("strip-root"))?,
+        "tree" => Export::directory(value)?,
+        _ => {
+            let (checkout, rev) = split_rev(value);
+            return Ok((Files::git(checkout), rev.unwrap_or("HEAD").to_string()));
+        }
+    };
+    let files = Files::Export(export);
+    let commit = files.resolve("HEAD")?;
+    Ok((files, commit))
+}
+
+fn check_strip(a: &Args) -> Result<()> {
+    ensure!(
+        !a.switch("strip-root") || a.opt("archive").is_some(),
+        "--strip-root goes with --archive"
+    );
+    Ok(())
+}
+
+/// The `--archive` or `--tree` of a command that reads one repository, with the name given to
+/// it; none when it has neither.
+pub fn export(a: &Args) -> Result<Option<(Option<&str>, Files)>> {
+    check_strip(a)?;
+    if a.ordered(&FILES[1..]).is_empty() {
+        return Ok(None);
+    }
+    let [(opt, spec)] = a.ordered(&FILES)[..] else {
+        bail!("give one --repo, --archive or --tree");
+    };
+    let (name, value) = parse_db(spec);
+    Ok(Some((name, open(a, opt, value)?.0)))
+}
+
+/// The `--db`, `--graph` and [`FILES`] values in command-line order, each named by its `name=`,
 /// else by the `name` its conventions give, the name its snapshot or graph file records, or its
-/// checkout's directory name. Names are unique.
+/// directory's or archive's file name. Names are unique.
 pub fn parse(a: &Args) -> Result<Vec<Named>> {
-    let out = parse_of(a, &["db", "repo", "graph"])?;
+    let out = parse_of(a, &["db", "repo", "archive", "tree", "graph"])?;
     if out.is_empty() {
-        bail!("give at least one --db, --repo or --graph");
+        bail!("give at least one --db, --repo, --archive, --tree or --graph");
     }
     Ok(out)
 }
 
-/// The values of the options `opts` among `--db`, `--repo` and `--graph`, as [`parse`] reads them.
-/// With `repo` among them, each `--conventions` is bound to its `--repo` before names resolve.
+/// The values of the options `opts` among those of [`parse`], as it reads them. With [`FILES`]
+/// among them, each `--conventions` is bound to its repository before names resolve.
 pub fn parse_of(a: &Args, opts: &[&str]) -> Result<Vec<Named>> {
-    let bound = if opts.contains(&"repo") {
-        conventions(a)?
-    } else {
-        Vec::new()
-    };
+    let mut opened = Vec::new();
+    let mut bound = Vec::new();
+    if opts.contains(&"repo") {
+        check_strip(a)?;
+        for (opt, spec) in a.ordered(&FILES) {
+            opened.push((spec, open(a, opt, parse_db(spec).1)?));
+        }
+        bound = conventions(a, &opened)?;
+    }
+    let mut opened = opened.into_iter().zip(bound);
     let mut out: Vec<Named> = Vec::new();
-    let mut repo_index = 0;
     for (opt, spec) in a.ordered(opts) {
         let (name, value) = parse_db(spec);
         let (name, source) = match opt {
@@ -127,28 +169,26 @@ pub fn parse_of(a: &Args, opts: &[&str]) -> Result<Vec<Named>> {
             }
             #[cfg(not(feature = "full"))]
             "db" => return Err(crate::util::needs_full_build("--db")),
-            "repo" => {
-                let (checkout, rev) = split_rev(value);
-                let rev = rev.unwrap_or("HEAD");
-                let conventions = bound.get(repo_index).cloned().flatten();
-                repo_index += 1;
-                let name = match name {
-                    Some(n) => n.to_string(),
-                    None => checkout_default_name(checkout, rev, conventions.as_deref())?,
-                };
-                let source = Source::Repo {
-                    checkout: checkout.to_string(),
-                    rev: rev.to_string(),
-                    conventions,
-                };
-                (name, source)
-            }
-            _ => {
+            "graph" => {
                 let name = match name {
                     Some(n) => n.to_string(),
                     None => read_header(Path::new(value))?.repo,
                 };
                 (name, Source::Graph(PathBuf::from(value)))
+            }
+            _ => {
+                let ((_, (files, rev)), conventions) =
+                    opened.next().expect("every repository is opened");
+                let name = match name {
+                    Some(n) => n.to_string(),
+                    None => default_name(&files, &rev, conventions.as_deref())?,
+                };
+                let source = Source::Repo {
+                    files,
+                    rev,
+                    conventions,
+                };
+                (name, source)
             }
         };
         if out.iter().any(|n| n.name == name) {
@@ -159,18 +199,14 @@ pub fn parse_of(a: &Args, opts: &[&str]) -> Result<Vec<Named>> {
     Ok(out)
 }
 
-/// The conventions file of each `--repo`, in order. A `--conventions <name>=<file>` applies to
-/// the `--repo` given that name, else to the one whose checkout's directory has it; a file
-/// without `name=` applies to the only `--repo`. Files are bound before names resolve, since a
+/// The conventions file of each of the `opened` values, in order. A `--conventions <name>=<file>`
+/// applies to the repository given that name, else to the one whose directory or archive has it;
+/// a file without `name=` applies to the only repository. Files are bound before names resolve, since a
 /// file's `name` may name its repository.
-fn conventions(a: &Args) -> Result<Vec<Option<String>>> {
-    let repos: Vec<(Option<&str>, String)> = a
-        .all("repo")
-        .into_iter()
-        .map(|spec| {
-            let (name, value) = parse_db(spec);
-            (name, repo_name(split_rev(value).0))
-        })
+fn conventions(a: &Args, opened: &[(&str, (Files, String))]) -> Result<Vec<Option<String>>> {
+    let repos: Vec<(Option<&str>, String)> = opened
+        .iter()
+        .map(|(spec, (files, _))| (parse_db(spec).0, files.default_name()))
         .collect();
     let mut out: Vec<Option<String>> = vec![None; repos.len()];
     for spec in a.all("conventions") {
@@ -187,8 +223,8 @@ fn conventions(a: &Args) -> Result<Vec<Option<String>>> {
                 match i {
                     Some(i) => (i, f),
                     None => bail!(
-                        "--conventions names {n:?}, which is not a --repo; only checkouts read \
-                         conventions"
+                        "--conventions names {n:?}, which is not a --repo, --archive or --tree; only \
+                         those read conventions"
                     ),
                 }
             }
@@ -196,15 +232,12 @@ fn conventions(a: &Args) -> Result<Vec<Option<String>>> {
                 1 => (0, f),
                 _ => bail!(
                     "--conventions {spec:?} names no repository; give it as <name>=<file> for one \
-                     of the --repo values"
+                     of the repositories"
                 ),
             },
         };
         if out[i].replace(file.to_string()).is_some() {
-            bail!(
-                "two --conventions files for the --repo {:?}",
-                a.all("repo")[i]
-            );
+            bail!("two --conventions files for {:?}", opened[i].0);
         }
     }
     Ok(out)
@@ -234,10 +267,12 @@ pub fn load(named: &[Named], mode: Load) -> Result<(Vec<Repo>, Checks)> {
     let mut pending = Vec::new();
     for (i, n) in named.iter().enumerate() {
         let mut graph_sha256 = None;
+        let revision_source;
         let (revision, g, conventions, checks) = match &n.source {
             #[cfg(feature = "full")]
             Source::Db(dir) => {
                 let snap = Workspace::open(dir).open_current()?;
+                revision_source = RevisionSource::Git;
                 let checks = if own {
                     crate::flows::snapshot_checks(&snap.meta)?
                 } else {
@@ -252,24 +287,26 @@ pub fn load(named: &[Named], mode: Load) -> Result<(Vec<Repo>, Checks)> {
                 )
             }
             Source::Repo {
-                checkout,
+                files,
                 rev,
                 conventions,
             } => {
-                let sha = resolve(checkout, rev)?;
-                let loaded = crate::conventions::load(checkout, &sha, conventions.as_deref())?;
+                let sha = files.resolve(rev)?;
+                revision_source = files.revision_source();
+                let loaded = crate::conventions::load(files, &sha, conventions.as_deref())?;
                 let checks = if own {
-                    crate::checks::at_revision(checkout, &sha)?.map(|(c, _)| c)
+                    crate::checks::at_revision(files, &sha)?.map(|(c, _)| c)
                 } else {
                     None
                 };
                 let source = loaded.source.clone();
-                pending.push((i, checkout, loaded));
+                pending.push((i, files, loaded));
                 (sha, Graph::default(), source, checks)
             }
             Source::Graph(file) => {
                 let (h, g) = read(file)?;
                 graph_sha256 = Some(h.sha256);
+                revision_source = h.revision_source;
                 let conventions = crate::conventions::described(&h.conventions_source);
                 (h.revision, g, conventions, None)
             }
@@ -277,6 +314,7 @@ pub fn load(named: &[Named], mode: Load) -> Result<(Vec<Repo>, Checks)> {
         repos.push(Repo {
             name: n.name.clone(),
             revision,
+            revision_source,
             g,
             conventions,
             graph_sha256,
@@ -307,18 +345,18 @@ pub fn load(named: &[Named], mode: Load) -> Result<(Vec<Repo>, Checks)> {
         checks.accepts.truncate(1);
     }
     let wanted = crate::evidence::wanted(&checks, repos.first().map(|r| r.name.as_str()));
-    for (i, checkout, loaded) in pending {
+    for (i, files, loaded) in pending {
         let r = &mut repos[i];
         let selectors: Vec<_> = wanted.get(&r.name).into_iter().flatten().cloned().collect();
         eprintln!("{}: conventions {}", r.name, loaded.describe());
-        let mut files = GraphFiles::default();
+        let mut kept = GraphFiles::default();
         let (g, digests) = graph_with(
-            checkout,
+            files,
             &r.revision,
             MAX_FILE_BYTES,
             threads(),
             &loaded.conv,
-            (!matches!(mode, Load::Evidence { .. })).then_some(&mut files),
+            (!matches!(mode, Load::Evidence { .. })).then_some(&mut kept),
             &selectors,
         )?;
         r.g = g;
@@ -335,6 +373,9 @@ pub struct Header {
     format: u64,
     pub repo: String,
     pub revision: String,
+    /// Files written before it was recorded came from a checkout.
+    #[serde(default)]
+    revision_source: RevisionSource,
     rules: String,
     #[serde(default)]
     conventions_source: String,
@@ -587,7 +628,7 @@ pub fn write_lines(out: &mut impl Write, g: &Graph) -> Result<()> {
 pub fn write(
     path: &Path,
     repo: &str,
-    revision: &str,
+    revision: (&str, RevisionSource),
     conventions: &Option<(String, String)>,
     g: &Graph,
 ) -> Result<()> {
@@ -612,7 +653,7 @@ pub fn write(
 fn write_to(
     path: &Path,
     repo: &str,
-    revision: &str,
+    revision: (&str, RevisionSource),
     conventions: &Option<(String, String)>,
     g: &Graph,
 ) -> Result<()> {
@@ -626,7 +667,8 @@ fn write_to(
             "format": FORMAT,
             "tool": crate::report::tool(),
             "repo": repo,
-            "revision": revision,
+            "revision": revision.0,
+            "revision_source": revision.1,
             "conventions": conventions.as_ref().map(|(_, blob)| blob),
             "conventions_source": crate::conventions::describe(conventions),
             "rules": graph::DESCRIPTION,

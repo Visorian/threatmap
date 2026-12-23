@@ -14,6 +14,7 @@
 //! makes the rule `unproven` for that site.
 
 use crate::evidence::Evidence;
+use crate::files::Files;
 use crate::flows::{CallSite, Item, Link, R, World};
 use crate::graph::Cite;
 use anyhow::{Context, Result, bail};
@@ -639,9 +640,9 @@ pub fn load_file(f: &str) -> Result<Checks> {
     parse(&text, &cite)
 }
 
-/// The checks the revision `sha` of `repo` carries, with the file's blob id, or none.
-pub fn at_revision(repo: &str, sha: &str) -> Result<Option<(Checks, String)>> {
-    from_blob(crate::conventions::blob_at(repo, sha, FILE)?, sha)
+/// The checks the revision `sha` of `files` carries, with the file's blob id, or none.
+pub fn at_revision(files: &Files, sha: &str) -> Result<Option<(Checks, String)>> {
+    from_blob(crate::conventions::blob_at(files, sha, FILE)?, sha)
 }
 
 /// The checks of the file `found` at revision `sha`, as `blob_at` reads it, and its blob id.

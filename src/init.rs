@@ -1,5 +1,6 @@
 //! Draft a model from HEAD. Graph evidence can suggest scope, never trust or approval.
 use crate::checks::{self, Class};
+use crate::files::{Files, git_bytes};
 use crate::graph::{self, Graph};
 use crate::model::{ASSETS_PROMPT, SCOPE_PROMPT};
 use crate::util::{Args, Spec};
@@ -59,7 +60,7 @@ pub fn run(raw: &[String]) -> Result<()> {
     let repo = a.req("repo")?;
     let root = Path::new(repo);
     ensure!(
-        checkout::git_bytes(
+        git_bytes(
             repo,
             &["rev-parse", "--show-prefix", "--is-inside-work-tree"]
         )? == b"\ntrue\n",
@@ -95,13 +96,13 @@ pub fn run(raw: &[String]) -> Result<()> {
     let has_checks = present(&checks, false)?;
 
     let (sha, g, _) = checkout::graph_of(
-        repo,
+        &Files::git(repo),
         "HEAD",
         sources::MAX_FILE_BYTES,
         sources::threads(),
         has_config.then(|| config.to_str().unwrap()),
     )?;
-    let tree = checkout::git_bytes(repo, &["ls-tree", "-r", "-z", "--full-tree", &sha])?;
+    let tree = git_bytes(repo, &["ls-tree", "-r", "-z", "--full-tree", &sha])?;
     let mut files = BTreeSet::new();
     for row in tree.split(|&b| b == 0) {
         let Some((meta, path)) = std::str::from_utf8(row)

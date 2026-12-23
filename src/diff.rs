@@ -9,9 +9,10 @@
 //! by what they connect and the file that declares them, contract copies by content and pairing,
 //! and unresolved sites and check findings by their stable ids, so moved lines are no change.
 
-use crate::checkout::{GraphFiles, graph_with, resolve};
+use crate::checkout::{GraphFiles, graph_with};
 use crate::checks::{self, Checks, State};
 use crate::conventions::{self, Loaded};
+use crate::files::Files;
 use crate::flows::{Contract, HIDDEN, Item, Link, R, Repo, Report, Section, World, parse_db};
 use crate::graph::guard::implementations;
 use crate::graph::{Cite, Edge, Node, line_count};
@@ -1073,7 +1074,14 @@ fn markdown(d: &Diff, groups: &[Group], new: &[(&str, usize)], checks: &[String]
     );
     let joined: Vec<String> = d.head.repos[1..]
         .iter()
-        .map(|r| format!("`{}` at `{}`", r.name, r.revision))
+        .map(|r| {
+            format!(
+                "`{}` at `{}`{}",
+                r.name,
+                r.revision,
+                r.revision_source.note()
+            )
+        })
         .collect();
     if !joined.is_empty() {
         out.push_str(&format!(", joined with {}", joined.join(", ")));
@@ -1141,7 +1149,9 @@ fn to_json(d: &Diff, groups: &[Group], new: &[(&str, usize)], checks: &[String])
         "repo": b.name,
         "base": b.revision,
         "head": h.revision,
-        "joined": d.head.repos[1..].iter().map(|r| json!({"name": r.name, "revision": r.revision})).collect::<Vec<_>>(),
+        "joined": d.head.repos[1..].iter().map(|r| json!({
+            "name": r.name, "revision": r.revision, "revision_source": r.revision_source,
+        })).collect::<Vec<_>>(),
         "checks": checks,
         "coverage": {"base": d.base.repos_json(), "head": d.head.repos_json()},
         "new_findings": new.iter().map(|(_, n)| n).sum::<usize>(),
@@ -1285,8 +1295,9 @@ pub(crate) fn compare(a: &Args, impact: bool) -> Result<Comparison> {
         },
         _ => bail!("give one --conventions file"),
     };
-    let target = resolve(checkout, a.req("base")?)?;
-    let head_sha = resolve(checkout, a.opt("head").unwrap_or("HEAD"))?;
+    let files = Files::git(checkout);
+    let target = files.resolve(a.req("base")?)?;
+    let head_sha = files.resolve(a.opt("head").unwrap_or("HEAD"))?;
     let base_sha = if impact {
         impact::merge_base(checkout, &target, &head_sha)?
     } else {
@@ -1295,8 +1306,8 @@ pub(crate) fn compare(a: &Args, impact: bool) -> Result<Comparison> {
     // The root files at both revisions, read once for loading and for their edits.
     let both = |path: &str| -> Result<Edit> {
         Ok((
-            conventions::blob_at(checkout, &base_sha, path)?,
-            conventions::blob_at(checkout, &head_sha, path)?,
+            conventions::blob_at(&files, &base_sha, path)?,
+            conventions::blob_at(&files, &head_sha, path)?,
         ))
     };
     let conventions_at = both(conventions::FILE)?;
@@ -1322,7 +1333,7 @@ pub(crate) fn compare(a: &Args, impact: bool) -> Result<Comparison> {
         None => if target == base_sha {
             checks::from_blob(checks_at.0.clone(), &target)?
         } else {
-            checks::at_revision(checkout, &target)?
+            checks::at_revision(&files, &target)?
         }
         .map(|(c, _)| c.owned_by(&name))
         .unwrap_or_default(),
@@ -1338,7 +1349,7 @@ pub(crate) fn compare(a: &Args, impact: bool) -> Result<Comparison> {
     let mut kept = GraphFiles::default();
     let mut world = |sha: &str, loaded: &Loaded, what: &str| -> Result<World> {
         let (g, digests) = graph_with(
-            checkout,
+            &files,
             sha,
             MAX_FILE_BYTES,
             sources::threads(),
@@ -1350,6 +1361,7 @@ pub(crate) fn compare(a: &Args, impact: bool) -> Result<Comparison> {
         let mut repos = vec![Repo {
             name: name.clone(),
             revision: sha.to_string(),
+            revision_source: files.revision_source(),
             g,
             conventions: loaded.source.clone(),
             graph_sha256: None,

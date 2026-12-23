@@ -15,6 +15,7 @@ mod embed;
 #[cfg(feature = "full")]
 mod eval;
 mod evidence;
+mod files;
 mod flows;
 mod graph;
 #[cfg(feature = "full")]
@@ -49,15 +50,15 @@ const USAGE: &str = "usage:
   threatmap ask --change \"description\" --db <workspace> [--budget 2000] [--json]
   threatmap mcp --db <workspace>   (MCP server on stdio; `threatmap mcp --help` shows how to register it)
   threatmap replay --db <workspace> --queries <queries.jsonl> --vectors <queries.bin> [--budget 2000]
-  threatmap flows <--db|--repo|--graph ...> [--from <selector>] [--to <selector>] [--check [--checks <file>] [--baseline <report>]] [--json]
-  threatmap graph --repo [<name>=]<checkout>[@<rev>] [--conventions <file>] [--out <file>]   (interface graph of a revision)
+  threatmap flows <--db|--repo|--archive|--tree|--graph ...> [--from <selector>] [--to <selector>] [--check [--checks <file>] [--baseline <report>]] [--json]
+  threatmap graph <--repo [<name>=]<checkout>[@<rev>]|--archive <file>@<commit>|--tree <directory>@<commit>> [--conventions <file>] [--out <file>]   (interface graph of a revision)
   threatmap diff --repo [<name>=]<checkout> --base <rev> [--head HEAD] [--checks <file>] [--db|--graph ...] [--json] [--fail-on-new]
   threatmap init --repo <checkout> [--out <directory>]
-  threatmap model [--threat-model <path>] [--sync] [--repo <checkout>] [--checks <file>] [--json]
+  threatmap model [--threat-model <path>] [--sync] [--repo <checkout>|--archive <file>@<commit>|--tree <directory>@<commit>] [--checks <file>] [--json]
   threatmap diagram --repo [<name>=]<checkout> [--base <rev>] [--head HEAD] [--threat-model|--external-model <path>] --out <directory|file.svg|file.html> [--canvas <canvas.js>]
   threatmap impact --repo [<name>=]<checkout> --base <target> [--head HEAD] [--threat-model|--external-model <path>] [--json] [--fail-on-new] [--strict]
-  threatmap report <--db|--repo|--graph ...> [--base <target> [--head HEAD]] [--threat-model|--external-model <path>] [--checks <file>] [--graph-out <file>]   (one JSON report)
-  threatmap evidence --repo [<name>=]<checkout>[@<rev>] ... [--checks <file>] [--accept <id>]   (digests of accept entries' evidence)
+  threatmap report <--db|--repo|--archive|--tree|--graph ...> [--base <target> [--head HEAD]] [--threat-model|--external-model <path>] [--checks <file>] [--graph-out <file>]   (one JSON report)
+  threatmap evidence <--repo|--archive|--tree ...> [--checks <file>] [--accept <id>]   (digests of accept entries' evidence)
   threatmap <corpus|queries|embed|eval> --flag value ...   (benchmark harness)
   threatmap --version
 Run `threatmap <command> --help` for a command's options.
@@ -69,7 +70,7 @@ Use `impact --strict` to require complete inputs, clean checks and an unchanged 
 /// What `--help` adds in a build without the `full` feature.
 #[cfg(not(feature = "full"))]
 const SLIM: &str =
-    "This is the slim build: graph, flows, diff, init, model, diagram, impact, report and evidence with --repo and --graph. index, ask,
+    "This is the slim build: graph, flows, diff, init, model, diagram, impact, report and evidence with --repo, --archive, --tree and --graph. index, ask,
 mcp, replay, the benchmark commands and --db need the full build (threatmap-x86_64-linux).";
 
 fn main() -> ExitCode {

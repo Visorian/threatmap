@@ -227,6 +227,25 @@ fn may_hold_httproute(path: &str, text: &str) -> bool {
 pub const HTTPROUTE_LINE: &str =
     r#"^[[:space:]]*kind:[[:space:]]*["']?HTTPRoute["']?[[:space:]]*(#.*)?$"#;
 
+/// Whether `line` is one that [`HTTPROUTE_LINE`] matches.
+pub fn httproute_line(line: &[u8]) -> bool {
+    let trim = |s: &[u8]| {
+        s.iter()
+            .take_while(|b| matches!(b, b' ' | b'\t'..=b'\r'))
+            .count()
+    };
+    let quote = |s: &[u8]| usize::from(matches!(s.first(), Some(b'"' | b'\'')));
+    let Some(value) = line[trim(line)..].strip_prefix(b"kind:") else {
+        return false;
+    };
+    let value = &value[trim(value)..];
+    let Some(rest) = value[quote(value)..].strip_prefix(b"HTTPRoute") else {
+        return false;
+    };
+    let rest = &rest[quote(rest)..];
+    matches!(rest[trim(rest)..].first(), None | Some(b'#'))
+}
+
 fn is_yaml(path: &str) -> bool {
     path.ends_with(".yaml") || path.ends_with(".yml")
 }
@@ -575,5 +594,48 @@ mod tests {
         );
         assert_eq!(c("gateway:{name}", "gw:public"), None);
         assert_eq!(c("{name}", "x"), Some("x".into()));
+    }
+
+    /// Both ways to find the files the `gateway-api` preset reads must select the same ones.
+    #[test]
+    fn a_line_matches_as_git_matches_the_expression() {
+        let lines = [
+            "kind: HTTPRoute",
+            "kind:HTTPRoute",
+            " \t kind:\t\"HTTPRoute\"  # a comment",
+            "kind: 'HTTPRoute'\r",
+            "kind: \"HTTPRoute",
+            "kind: HTTPRoute#x",
+            "kind: HTTPRoute x",
+            "kind: HTTPRoutes",
+            "kind : HTTPRoute",
+            "- kind: HTTPRoute",
+            "kind: ''HTTPRoute",
+            "Kind: HTTPRoute",
+            "kind: GRPCRoute",
+            "",
+        ];
+        let dir = std::env::temp_dir().join(format!("threatmap-lines-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(dir.join("lines"), lines.join("\n")).unwrap();
+        let out = std::process::Command::new("git")
+            .args(["grep", "--no-index", "--no-color", "-h", "-n", "-a", "-E"])
+            .args(["-e", super::HTTPROUTE_LINE, "--", "lines"])
+            .current_dir(&dir)
+            .output()
+            .unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        let git: Vec<usize> = String::from_utf8(out.stdout)
+            .unwrap()
+            .split_terminator('\n')
+            .map(|l| l.split(':').next().unwrap().parse().unwrap())
+            .collect();
+        let own: Vec<usize> = (1..)
+            .zip(lines)
+            .filter(|(_, l)| super::httproute_line(l.as_bytes()))
+            .map(|(n, _)| n)
+            .collect();
+        assert_eq!(own, git);
+        assert_eq!(own, [1, 2, 3, 4, 5, 6]);
     }
 }

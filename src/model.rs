@@ -1,10 +1,11 @@
 //! One set of decisions for impact reports, diagrams and model review, read from Markdown or JSON.
-use crate::checkout::git_bytes;
 use crate::conventions::glob;
+use crate::files::Files;
 use crate::util::{Args, Spec};
-use crate::{checks, date};
+use crate::{checks, date, sources};
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
+use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet};
 use std::process::ExitCode;
 
@@ -137,10 +138,10 @@ impl<'a> Selection<'a> {
         }
     }
 
-    /// The decisions, at `rev` of `repo` unless the model is external.
-    pub(crate) fn sections(&self, repo: &str, rev: &str) -> Result<Option<Vec<Section>>> {
+    /// The decisions, at `rev` of `files` unless the model is external.
+    pub(crate) fn sections(&self, files: &Files, rev: &str) -> Result<Option<Vec<Section>>> {
         match self {
-            Self::Repository(path) => at(repo, rev, path),
+            Self::Repository(path) => at(files, rev, path),
             Self::External(local) => Ok(Some(local.model.sections.clone())),
         }
     }
@@ -394,14 +395,18 @@ const ACCEPTED: &[&str] = &["Approved by", "Reason", "Expires"];
 const SPEC: Spec = Spec {
     usage:
         "usage: threatmap model [--threat-model <directory|file>] [--repo <checkout>] [--checks <file>] [--sync] [--json]
+       threatmap model --archive <file>@<commit> [--strip-root] [--threat-model <path>] [--checks <file>] [--json]
+       threatmap model --tree <directory>@<commit> [--threat-model <path>] [--checks <file>] [--json]
   Default to docs/threat-model under --repo or the current directory.
   --sync refreshes just the generated index and inline diagrams in a model directory.
   Review a local Markdown or .json model for incomplete records and overdue decisions (UTC).
   --repo checks Code and Tests globs against tracked files at HEAD.
+  --archive and --tree review the model of a commit without Git, by its repository-relative path.
+  They check the globs against the files they hold (`threatmap flows --help`).
   --checks checks rule references in a local checks file against model IDs.
   Exits 1 for review gaps, 2 for unreadable files or invalid mapping syntax.",
-    options: &["threat-model", "repo", "checks"],
-    switches: &["json", "sync"],
+    options: &["threat-model", "repo", "archive", "tree", "checks"],
+    switches: &["json", "sync", "strip-root"],
     positional: 0,
 };
 
@@ -577,16 +582,16 @@ impl Review {
     /// The review of the model and the mapped paths at commit `sha`, which gaps call `rev`, or
     /// none when the commit has no model.
     pub(crate) fn at<'a>(
-        repo: &str,
+        files: &Files,
         (sha, rev): (&str, &str),
         path: &str,
         rules: impl IntoIterator<Item = &'a checks::Rule>,
     ) -> Result<Option<Self>> {
         let mut gaps = Vec::new();
-        let Some(model) = directory::review_at(repo, sha, path, &mut gaps)? else {
+        let Some(model) = directory::review_at(files, sha, path, &mut gaps)? else {
             return Ok(None);
         };
-        let tree = tree(repo, sha)?;
+        let tree = files.paths(sha)?;
         let paths = tree.split_terminator('\0').collect();
         Ok(Some(Self::new(model, gaps, Some((rev, &paths)), rules)))
     }
@@ -594,11 +599,11 @@ impl Review {
     /// The review of an external model, with the mapped paths at a commit of a checkout if given.
     pub(crate) fn external<'a>(
         local: &Local,
-        commit: Option<(&str, &str, &str)>,
+        commit: Option<(&Files, &str, &str)>,
         rules: impl IntoIterator<Item = &'a checks::Rule>,
     ) -> Result<Self> {
         let tree = commit
-            .map(|(repo, sha, rev)| Ok::<_, anyhow::Error>((rev, tree(repo, sha)?)))
+            .map(|(files, sha, rev)| Ok::<_, anyhow::Error>((rev, files.paths(sha)?)))
             .transpose()?;
         let paths = tree
             .as_ref()
@@ -611,7 +616,7 @@ impl Review {
     pub(crate) fn json(&self) -> serde_json::Value {
         crate::report::document(
             "model",
-            serde_json::json!({
+            json!({
                 "date": self.date,
                 "structured": self.model.structured,
                 "source": self.model.source,
@@ -623,38 +628,56 @@ impl Review {
     }
 }
 
-/// The paths tracked at `rev`, each ended by a NUL.
-fn tree(repo: &str, rev: &str) -> Result<String> {
-    Ok(String::from_utf8(git_bytes(
-        repo,
-        &["ls-tree", "-r", "--full-tree", "-z", "--name-only", rev],
-    )?)?)
-}
-
 pub fn run(raw: &[String]) -> Result<ExitCode> {
     let Some(a) = Args::parse(raw, &SPEC)? else {
         return Ok(ExitCode::SUCCESS);
     };
-    let default = a.opt("repo").map(|repo| format!("{repo}/{DEFAULT}"));
-    let path = a
-        .opt("threat-model")
-        .or(default.as_deref())
-        .unwrap_or(DEFAULT);
-    let local = directory::local(path, a.switch("sync"))?;
-    let tree = a.opt("repo").map(|repo| tree(repo, "HEAD")).transpose()?;
-    let paths = tree
-        .as_ref()
-        .map(|t| t.split_terminator('\0').collect::<BTreeSet<_>>());
     let checks = a
         .opt("checks")
         .map(checks::load_file)
         .transpose()?
         .unwrap_or_default();
-    let tracked = paths.as_ref().map(|paths| ("HEAD", paths));
-    let review = Review::new(local.model, local.gaps, tracked, &checks.rules);
-    if a.switch("json") {
-        println!("{}", review.json());
+    let export = sources::export(&a)?;
+    let mut revision = None;
+    let review = if let Some((_, files)) = &export {
+        ensure!(
+            !a.switch("sync"),
+            "--sync writes a local model directory, not an --archive or --tree"
+        );
+        let path = a.opt("threat-model").unwrap_or(DEFAULT);
+        let sha = files.resolve("HEAD")?;
+        let review = Review::at(files, (&sha, &sha), path, &checks.rules)?
+            .with_context(|| format!("no threat model at {path} in {sha}"))?;
+        revision = Some((sha, files.revision_source()));
+        review
     } else {
+        let default = a.opt("repo").map(|repo| format!("{repo}/{DEFAULT}"));
+        let path = a
+            .opt("threat-model")
+            .or(default.as_deref())
+            .unwrap_or(DEFAULT);
+        let local = directory::local(path, a.switch("sync"))?;
+        let tree = a
+            .opt("repo")
+            .map(|repo| Files::git(repo).paths("HEAD"))
+            .transpose()?;
+        let paths = tree
+            .as_ref()
+            .map(|t| t.split_terminator('\0').collect::<BTreeSet<_>>());
+        let tracked = paths.as_ref().map(|paths| ("HEAD", paths));
+        Review::new(local.model, local.gaps, tracked, &checks.rules)
+    };
+    if a.switch("json") {
+        let mut doc = review.json();
+        if let Some((sha, source)) = &revision {
+            doc["revision"] = json!(sha);
+            doc["revision_source"] = json!(source);
+        }
+        println!("{doc}");
+    } else {
+        if let Some((sha, source)) = &revision {
+            println!("{sha}{}", source.note());
+        }
         let Review { date, model, gaps } = &review;
         let sections = &model.sections;
         println!(

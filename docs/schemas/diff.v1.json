@@ -24,7 +24,8 @@
         "required": ["name", "revision"],
         "properties": {
           "name": { "type": "string" },
-          "revision": { "$ref": "common.v1.json#/$defs/revision" }
+          "revision": { "$ref": "common.v1.json#/$defs/revision" },
+          "revision_source": { "$ref": "common.v1.json#/$defs/revision_source" }
         }
       }
     },

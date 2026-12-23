@@ -1,10 +1,11 @@
 //! `threatmap index`: chunk the tracked blobs of one Git revision and write a new snapshot.
 
-use crate::checkout::{git_bytes, read_blobs, resolve, tracked_blobs};
+use crate::checkout::{read_blobs, tracked_blobs};
 use crate::conventions;
 use crate::corpus::{Chunk, chunk_file, included};
 use crate::embed::{Client, embed_all};
 use crate::eval::{dot, normalise};
+use crate::files::{Files, git_bytes};
 use crate::graph;
 use crate::lexical;
 use crate::snapshot::{ChunkRow, Meta, Workspace};
@@ -223,10 +224,11 @@ pub fn run(raw: &[String]) -> Result<()> {
 
     let top = String::from_utf8(git_bytes(repo, &["rev-parse", "--show-toplevel"])?)?;
     let top = Path::new(top.trim()).canonicalize()?;
-    let sha = resolve(repo, rev)?;
+    let files = Files::git(repo);
+    let sha = files.resolve(rev)?;
     let ws = Workspace::create(db, &top)?;
     let tests = a.switch("include-tests");
-    let loaded = conventions::load(repo, &sha, a.opt("conventions"))?;
+    let loaded = conventions::load(&files, &sha, a.opt("conventions"))?;
     let conv = &loaded.conv;
     eprintln!("conventions: {}", loaded.describe());
     let crate::checkout::Tracked {
@@ -235,7 +237,7 @@ pub fn run(raw: &[String]) -> Result<()> {
         skipped,
         coverage,
     } = tracked_blobs(
-        repo,
+        &files,
         &sha,
         max_file,
         conv,
@@ -245,7 +247,7 @@ pub fn run(raw: &[String]) -> Result<()> {
     for p in &skipped {
         eprintln!("skipping {p}: path is not UTF-8");
     }
-    let contents = read_blobs(repo, &blobs)?;
+    let contents = read_blobs(&files, &blobs)?;
     let mut chunks: Vec<Chunk> = Vec::new();
     let mut rows = Vec::new();
     let mut n_files = 0;
@@ -328,7 +330,7 @@ pub fn run(raw: &[String]) -> Result<()> {
         graph: Some(graph::DESCRIPTION.to_string()),
         conventions: Some(loaded.describe()),
         name: loaded.conv.name.clone(),
-        checks: conventions::blob_at(repo, &sha, crate::checks::FILE)?,
+        checks: conventions::blob_at(&files, &sha, crate::checks::FILE)?,
     };
     let client = || Client::new(endpoint, model, key_from_env(&key_env));
 

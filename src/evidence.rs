@@ -7,19 +7,21 @@
 //! through direct calls, each call's path, kind and argument shape; of any other, its path and
 //! blob id; framed by length prefixes and sorted. When a digest differs at the revision checked,
 //! or a selector names nothing there, the entry no longer holds its findings. Only a graph built
-//! from a checkout's blobs (`--repo`) has digests; a `--db` workspace or a `--graph` file holds
+//! from a revision's files (`--repo`, `--archive` or `--tree`) has digests; a `--db` workspace or a `--graph` file holds
 //! no blobs or syntax trees, so an entry with evidence holds nothing there.
 
 use crate::checks::{Accept, Checks};
+use crate::files::{Files, Pattern, SYMLINK};
 use crate::flows::Repo;
 use crate::graph::{
     BaseUrl, Found, Mentions, Reference, SCRIPT_EXTS, TsConfigs, has_word, quotes_stem, unescape,
 };
+use crate::sources;
 use crate::util::{Args, Spec};
 use anyhow::{Context, Result, bail};
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::{self, Write as _};
-use std::process::{Command, ExitCode};
+use std::process::ExitCode;
 
 /// What an evidence selector names in one repository.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -228,9 +230,9 @@ fn callers_digest(refs: &[Reference]) -> String {
     crate::util::fields_digest(fields.into_iter().flatten())
 }
 
-/// What `selectors` pin at revision `sha` of the checkout `repo`. `found` holds the records of
+/// What `selectors` pin at revision `sha` of `files`. `found` holds the records of
 /// each `callers:` selector, by module path and function, or why it names no function.
-pub fn digests(repo: &str, sha: &str, selectors: &[Selector], found: &Found) -> Result<Digests> {
+pub fn digests(files: &Files, sha: &str, selectors: &[Selector], found: &Found) -> Result<Digests> {
     let paths: Vec<&str> = selectors
         .iter()
         .filter_map(|s| match s {
@@ -238,7 +240,7 @@ pub fn digests(repo: &str, sha: &str, selectors: &[Selector], found: &Found) -> 
             Selector::Callers(..) => None,
         })
         .collect();
-    let blobs = blob_ids(repo, sha, &paths)?;
+    let blobs = blob_ids(files, sha, &paths)?;
     let mut out = Digests::new();
     for s in selectors {
         let d = match s {
@@ -299,7 +301,7 @@ fn raw_word(text: &str, name: &str) -> bool {
 /// Search the unparsed files once for this batch of names and stems, then attribute each
 /// match to the selectors that use it. Escaped identifiers may have no literal match.
 pub fn mentions(
-    repo: &str,
+    files: &Files,
     sha: &str,
     names: &mut Mentions,
     stems: &mut Mentions,
@@ -315,25 +317,26 @@ pub fn mentions(
         .map(String::as_str)
         .chain(["\\u"])
         .collect();
-    let mut paths = grep_files(repo, sha, extensions, &patterns)?;
-    paths.retain(|p| !parsed(p));
-    // Bound the ls-tree argument list and the number of unparsed texts held at once.
+    let suffixes: Vec<&str> = extensions.iter().copied().collect();
+    let mut paths = files.search(sha, &suffixes, &Pattern::Any(&patterns))?;
+    paths.retain(|p| !declaration_file(p) && !parsed(p));
+    // Bound the list of paths and the number of unparsed texts held at once.
     for batch in paths.chunks(256) {
         let refs: Vec<_> = batch.iter().map(String::as_str).collect();
-        let ids = blob_ids(repo, sha, &refs)?;
+        let ids = blob_ids(files, sha, &refs)?;
         for chunk in refs.chunks(16) {
             let oids = chunk
                 .iter()
                 .map(|p| {
                     ids.get(p)
                         .map(String::as_str)
-                        .context("a file git grep found has no blob id")
+                        .context("a file the search found has no blob id")
                 })
                 .collect::<Result<Vec<_>>>()?;
             for ((&path, oid), text) in chunk
                 .iter()
                 .zip(&oids)
-                .zip(crate::checkout::blob_texts(repo, &oids)?)
+                .zip(crate::checkout::blob_texts(files, &oids)?)
             {
                 let decoded = unescape(&text);
                 for (word, hits) in &mut *names {
@@ -356,9 +359,9 @@ pub fn mentions(
 }
 
 /// The texts of the files at `paths` tracked at `sha`, in order.
-fn texts_at(repo: &str, sha: &str, paths: &[String]) -> Result<Vec<String>> {
+fn texts_at(files: &Files, sha: &str, paths: &[String]) -> Result<Vec<String>> {
     let refs: Vec<&str> = paths.iter().map(String::as_str).collect();
-    let ids = blob_ids(repo, sha, &refs)?;
+    let ids = blob_ids(files, sha, &refs)?;
     let oids = refs
         .iter()
         .map(|p| {
@@ -367,7 +370,7 @@ fn texts_at(repo: &str, sha: &str, paths: &[String]) -> Result<Vec<String>> {
                 .context("a file git grep found has no blob id")
         })
         .collect::<Result<Vec<&str>>>()?;
-    crate::checkout::blob_texts(repo, &oids)
+    crate::checkout::blob_texts(files, &oids)
 }
 
 /// What the tsconfig files (`tsconfig*.json`) tracked at `sha` among `paths` say about module
@@ -375,7 +378,7 @@ fn texts_at(repo: &str, sha: &str, paths: &[String]) -> Result<Vec<String>> {
 /// nothing tracked may use, and their `compilerOptions.baseUrl` directories. A tsconfig is read
 /// as JSON with comments and trailing commas; one that mentions `"paths"` or `"baseUrl"` and does
 /// not parse fails the search, since what it says would go unseen.
-pub fn tsconfigs(repo: &str, sha: &str, paths: &[String]) -> Result<TsConfigs> {
+pub fn tsconfigs(files: &Files, sha: &str, paths: &[String]) -> Result<TsConfigs> {
     let found: Vec<String> = paths
         .iter()
         .filter(|p| {
@@ -386,7 +389,7 @@ pub fn tsconfigs(repo: &str, sha: &str, paths: &[String]) -> Result<TsConfigs> {
         .collect();
     let mut keys = BTreeSet::new();
     let mut base_urls = BTreeSet::new();
-    for (path, text) in found.iter().zip(texts_at(repo, sha, &found)?) {
+    for (path, text) in found.iter().zip(texts_at(files, sha, &found)?) {
         if !text.contains("\"paths\"") && !text.contains("\"baseUrl\"") {
             continue;
         }
@@ -465,99 +468,28 @@ fn strip_jsonc(text: &str) -> String {
     kept
 }
 
-/// Candidate files containing any fixed pattern. Colour and path quoting are off whatever
-/// Git's configuration says. Unexpected output fails the search.
-fn grep_files(
-    repo: &str,
-    sha: &str,
-    extensions: &BTreeSet<&str>,
-    patterns: &BTreeSet<&str>,
-) -> Result<Vec<String>> {
-    let mut c = Command::new("git");
-    c.arg("-C")
-        .arg(repo)
-        .args(["grep", "--no-color", "-l", "-z", "-a", "-F", "--full-name"]);
-    for p in patterns {
-        c.arg("-e").arg(p);
-    }
-    c.arg(sha).arg("--");
-    for e in extensions {
-        c.arg(format!(":(top,glob)**/*{e}"));
-    }
-    let out = c.output().context("run git")?;
-    // Status 1: no file matches.
-    if !out.status.success() && out.status.code() != Some(1) {
-        bail!("git grep: {}", String::from_utf8_lossy(&out.stderr).trim());
-    }
-    let prefix = format!("{sha}:");
-    let mut entries: Vec<&[u8]> = out.stdout.split(|&b| b == 0).collect();
-    // Each path ends with a NUL, so the last piece is empty.
-    if entries.pop().is_some_and(|last| !last.is_empty()) {
-        bail!("git grep printed output that does not end with a NUL");
-    }
-    let mut found = Vec::with_capacity(entries.len());
-    for e in entries {
-        let path = std::str::from_utf8(e)
-            .ok()
-            .and_then(|s| s.strip_prefix(&prefix))
-            .filter(|p| !p.is_empty())
-            .with_context(|| {
-                format!(
-                    "git grep printed {:?}, which is no path at {sha}",
-                    String::from_utf8_lossy(e)
-                )
-            })?;
-        if !declaration_file(path) {
-            found.push(path.to_string());
-        }
-    }
-    Ok(found)
-}
-
 /// The blob ids of the files at `paths` tracked at `sha`, by path.
-fn blob_ids<'p>(repo: &str, sha: &str, paths: &[&'p str]) -> Result<HashMap<&'p str, String>> {
+fn blob_ids<'p>(files: &Files, sha: &str, paths: &[&'p str]) -> Result<HashMap<&'p str, String>> {
     if paths.is_empty() {
         return Ok(HashMap::new());
     }
-    let mut args = vec![
-        "--literal-pathspecs",
-        "ls-tree",
-        "-z",
-        "--full-tree",
-        sha,
-        "--",
-    ];
-    args.extend(paths);
-    let out = crate::checkout::git_bytes(repo, &args)?;
-    let requested: HashSet<_> = paths.iter().copied().collect();
-    let mut found: HashMap<&str, String> = HashMap::new();
-    for entry in out.split(|&b| b == 0).filter(|e| !e.is_empty()) {
-        let Some(tab) = entry.iter().position(|&b| b == b'\t') else {
-            bail!("malformed ls-tree entry");
-        };
-        let head = std::str::from_utf8(&entry[..tab])?;
-        let path = &entry[tab + 1..];
-        let [_, "blob", oid] = head.split_whitespace().collect::<Vec<_>>()[..] else {
-            continue;
-        };
-        if let Some(&p) = std::str::from_utf8(path)
-            .ok()
-            .and_then(|p| requested.get(p))
-        {
-            found.insert(p, oid.to_string());
-        }
-    }
-    Ok(found)
+    let requested: HashMap<_, _> = paths.iter().map(|p| (p.as_bytes(), *p)).collect();
+    Ok(files
+        .list(sha, paths)?
+        .iter()
+        .filter(|f| f.regular() || f.mode == SYMLINK)
+        .filter_map(|f| Some((*requested.get(&f.path[..])?, f.oid.clone())))
+        .collect())
 }
 
 const SPEC: Spec = Spec {
-    usage: "usage: threatmap evidence --repo [<name>=]<checkout>[@<rev>] ... [--conventions [<name>=]<file>]
+    usage: "usage: threatmap evidence <--repo|--archive|--tree ...> [--conventions [<name>=]<file>]
                          [--checks <file>] [--accept <id>]
   Prints the digests the revision has now for the evidence of each [[accept]] entry that
   carries some, or of the one --accept names: the entry's id and an `evidence = { ... }` line to
   put in it, with a comment listing the modules each callers: selector pins. The checks are
   those `flows --check` reads: the .threatmap-checks.toml each revision carries, or --checks
-  <file>; --repo and --conventions are read as `flows` reads them.
+  <file>; --repo, --archive, --tree and --conventions are read as `flows` reads them.
   A selector is file:<path>, digested as the file's Git blob id, or
   callers:<module path>#<function>, which names a function declaration or a const bound to an
   arrow or function expression that the module exports through an ESM binding or not at all;
@@ -581,11 +513,18 @@ const SPEC: Spec = Spec {
   parsed for this alone; .vue, .svelte, .astro, .mdx and .html files are pinned by blob when
   they mention the function.
   A <repo>: prefix names another repository; without one, a selector names the repository
-  whose checks file carries the entry, or for --checks the first --repo. A repository named
+  whose checks file carries the entry, or for --checks the first repository given. A repository named
   file or callers cannot be named by a prefix.
   Exit status: 0; 1 when a selector names nothing at the revision; 2 on any error.",
-    options: &["repo", "conventions", "checks", "accept"],
-    switches: &[],
+    options: &[
+        "repo",
+        "archive",
+        "tree",
+        "conventions",
+        "checks",
+        "accept",
+    ],
+    switches: &["strip-root"],
     positional: 0,
 };
 
@@ -653,13 +592,13 @@ pub fn run(raw: &[String]) -> Result<ExitCode> {
     let Some(a) = Args::parse(raw, &SPEC)? else {
         return Ok(ExitCode::SUCCESS);
     };
-    let named = crate::sources::parse_of(&a, &["repo"])?;
+    let named = sources::parse_of(&a, &sources::FILES)?;
     if named.is_empty() {
-        bail!("give at least one --repo");
+        bail!("give at least one --repo, --archive or --tree");
     }
-    let (repos, checks) = crate::sources::load(
+    let (repos, checks) = sources::load(
         &named,
-        crate::sources::Load::Evidence {
+        sources::Load::Evidence {
             file: a.opt("checks"),
             accept: a.opt("accept"),
         },
@@ -676,6 +615,12 @@ pub fn run(raw: &[String]) -> Result<ExitCode> {
     let quote = |s: &str| serde_json::to_string(s).context("quote a string for TOML");
     let mut missing = false;
     let mut out = String::new();
+    for r in &repos {
+        let note = r.revision_source.note();
+        if !note.is_empty() {
+            let _ = writeln!(out, "# {} {}{note}", r.name, r.revision);
+        }
+    }
     for e in entries {
         let _ = writeln!(out, "# {}\nid = {}", e.at, quote(&e.id)?);
         let mut pairs = Vec::new();

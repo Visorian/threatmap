@@ -24,6 +24,11 @@
       "description": "The Markdown text around the decisions. A structured model needs ## Scope, ## Assets and ## Architecture in it.",
       "type": "string"
     },
+    "revision": {
+      "description": "The commit of an --archive or --tree. Absent for a local model and within a report.",
+      "$ref": "common.v1.json#/$defs/revision"
+    },
+    "revision_source": { "$ref": "common.v1.json#/$defs/revision_source" },
     "sections": { "type": "array", "items": { "$ref": "#/$defs/section" } },
     "gaps": {
       "description": "What the records lack. Empty when the review found nothing.",

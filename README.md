@@ -71,7 +71,7 @@ In this example, `flows --check` exits with `1`. The diff names `no-direct-payme
 
 Run `threatmap graph --repo .` and look for the routes and calls you expect. The [built-in presets](docs/interface-graph.md#built-in-presets) recognize Nitro and Nuxt routes, Dapr invocations, OpenAPI documents, Kubernetes `HTTPRoute` resources and shared contracts. Configure [conventions](docs/conventions.md) for Go operation tables, custom clients, guards, gateways and allow lists.
 
-The `[[clients]]` configuration above resolves service IDs within one repository. Across repositories, Threatmap matches operation names, request paths and shared contracts. For example, trace a Go client's `charge` operation to the API route at tag `v2`. You can also load a [portable graph](docs/interface-graph.md#portable-graph-files) in place of a checkout.
+The `[[clients]]` configuration above resolves service IDs within one repository. Across repositories, Threatmap matches operation names, request paths and shared contracts. For example, trace a Go client's `charge` operation to the API route at tag `v2`. You can also load a [portable graph](docs/interface-graph.md#portable-graph-files) in place of a checkout, or read [a source archive or directory](docs/interface-graph.md#source-archives-and-directories) where Git is not available.
 
 ```nu
 threatmap flows --repo ~/src/payments-cli --repo ~/src/payments@v2 --from op:charge
