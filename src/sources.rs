@@ -19,7 +19,7 @@ use anyhow::{Context, Result, bail};
 use serde::Deserialize;
 use serde_json::json;
 use std::collections::HashMap;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 
 /// The graph file format this build writes and reads.
@@ -233,7 +233,8 @@ pub fn load(named: &[Named], mode: Load) -> Result<(Vec<Repo>, Checks)> {
     let mut repos = Vec::with_capacity(named.len());
     let mut pending = Vec::new();
     for (i, n) in named.iter().enumerate() {
-        let (revision, g, checks) = match &n.source {
+        let mut graph_sha256 = None;
+        let (revision, g, conventions, checks) = match &n.source {
             #[cfg(feature = "full")]
             Source::Db(dir) => {
                 let snap = Workspace::open(dir).open_current()?;
@@ -242,7 +243,13 @@ pub fn load(named: &[Named], mode: Load) -> Result<(Vec<Repo>, Checks)> {
                 } else {
                     None
                 };
-                (snap.meta.revision.clone(), snap.graph()?, checks)
+                let conventions = crate::flows::snapshot_conventions(&snap.meta);
+                (
+                    snap.meta.revision.clone(),
+                    snap.graph()?,
+                    conventions,
+                    checks,
+                )
             }
             Source::Repo {
                 checkout,
@@ -256,18 +263,23 @@ pub fn load(named: &[Named], mode: Load) -> Result<(Vec<Repo>, Checks)> {
                 } else {
                     None
                 };
+                let source = loaded.source.clone();
                 pending.push((i, checkout, loaded));
-                (sha, Graph::default(), checks)
+                (sha, Graph::default(), source, checks)
             }
             Source::Graph(file) => {
                 let (h, g) = read(file)?;
-                (h.revision, g, None)
+                graph_sha256 = Some(h.sha256);
+                let conventions = crate::conventions::described(&h.conventions_source);
+                (h.revision, g, conventions, None)
             }
         };
         repos.push(Repo {
             name: n.name.clone(),
             revision,
             g,
+            conventions,
+            graph_sha256,
             checks,
             evidence: None,
         });
@@ -324,6 +336,11 @@ pub struct Header {
     pub repo: String,
     pub revision: String,
     rules: String,
+    #[serde(default)]
+    conventions_source: String,
+    /// The SHA-256 of the whole file, set once it is read.
+    #[serde(skip)]
+    sha256: String,
     coverage: graph::Coverage,
     /// Lines of each kind the file holds, so a truncated file is refused.
     nodes: usize,
@@ -421,13 +438,14 @@ fn header_of(path: &Path, line: &str) -> Result<Header> {
 /// Reads a graph file.
 pub fn read(path: &Path) -> Result<(Header, Graph)> {
     let f = std::fs::File::open(path).with_context(|| format!("open {}", path.display()))?;
-    let mut lines = BufReader::new(f).lines();
+    let mut reader = BufReader::new(crate::util::Hashing::new(f));
+    let mut lines = reader.by_ref().lines();
     let first = lines
         .next()
         .transpose()
         .with_context(|| format!("read {}", path.display()))?
         .unwrap_or_default();
-    let header = header_of(path, &first)?;
+    let mut header = header_of(path, &first)?;
     let (mut nodes, mut edges, mut unresolved) = (Vec::new(), Vec::new(), Vec::new());
     let mut keys: HashMap<String, usize> = HashMap::new();
     for (i, l) in lines.enumerate() {
@@ -511,6 +529,8 @@ pub fn read(path: &Path) -> Result<(Header, Graph)> {
             }),
         }
     }
+    // The loop reached the end of the file, so every byte is hashed.
+    header.sha256 = reader.into_inner().sha256();
     let counts = (nodes.len(), edges.len(), unresolved.len());
     if counts != (header.nodes, header.edges, header.unresolved) {
         bail!(
@@ -568,7 +588,7 @@ pub fn write(
     path: &Path,
     repo: &str,
     revision: &str,
-    conventions: &crate::conventions::Loaded,
+    conventions: &Option<(String, String)>,
     g: &Graph,
 ) -> Result<()> {
     let name = path
@@ -593,7 +613,7 @@ fn write_to(
     path: &Path,
     repo: &str,
     revision: &str,
-    conventions: &crate::conventions::Loaded,
+    conventions: &Option<(String, String)>,
     g: &Graph,
 ) -> Result<()> {
     let f =
@@ -604,10 +624,11 @@ fn write_to(
         &json!({
             "type": "graph",
             "format": FORMAT,
+            "tool": crate::report::tool(),
             "repo": repo,
             "revision": revision,
-            "conventions": conventions.source.as_ref().map(|(_, blob)| blob),
-            "conventions_source": conventions.describe(),
+            "conventions": conventions.as_ref().map(|(_, blob)| blob),
+            "conventions_source": crate::conventions::describe(conventions),
             "rules": graph::DESCRIPTION,
             "format_id": format_id(),
             "coverage": g.coverage,

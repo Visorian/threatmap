@@ -4,6 +4,7 @@ use std::collections::HashMap;
 use std::fmt::Write as _;
 #[cfg(feature = "full")]
 use std::fs;
+use std::io::Read;
 #[cfg(feature = "full")]
 use std::io::{BufRead, BufReader, Write};
 #[cfg(feature = "full")]
@@ -16,8 +17,45 @@ pub fn fields_digest<'a>(fields: impl Iterator<Item = &'a str>) -> String {
         hash.update((field.len() as u64).to_be_bytes());
         hash.update(field.as_bytes());
     }
-    let mut hex = String::with_capacity(64);
-    for byte in hash.finalize() {
+    hex(&hash.finalize())
+}
+
+/// The SHA-256 of `bytes` as lowercase hex.
+pub fn sha256(bytes: &[u8]) -> String {
+    hex(&Sha256::digest(bytes))
+}
+
+/// A reader that hashes the bytes it passes on, as they are.
+pub struct Hashing<R> {
+    inner: R,
+    hash: Sha256,
+}
+
+impl<R> Hashing<R> {
+    pub fn new(inner: R) -> Self {
+        Self {
+            inner,
+            hash: Sha256::new(),
+        }
+    }
+
+    /// The SHA-256 of every byte read so far, as lowercase hex.
+    pub fn sha256(self) -> String {
+        hex(&self.hash.finalize())
+    }
+}
+
+impl<R: Read> Read for Hashing<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        self.hash.update(&buf[..n]);
+        Ok(n)
+    }
+}
+
+fn hex(bytes: &[u8]) -> String {
+    let mut hex = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
         let _ = write!(hex, "{byte:02x}");
     }
     hex

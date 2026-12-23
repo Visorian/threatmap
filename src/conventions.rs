@@ -587,13 +587,24 @@ pub struct Loaded {
 }
 
 impl Loaded {
-    /// The snapshot's record: the file's blob id and where it was read, or that there was none.
     pub fn describe(&self) -> String {
-        match &self.source {
-            Some((cite, blob)) => format!("{blob} {cite}"),
-            None => "none: every preset, no repository conventions".into(),
-        }
+        describe(&self.source)
     }
+}
+
+/// What snapshots and graph files record: the file's blob id and where it was read, or that there
+/// was none.
+pub fn describe(source: &Option<(String, String)>) -> String {
+    match source {
+        Some((cite, blob)) => format!("{blob} {cite}"),
+        None => "none: every preset, no repository conventions".into(),
+    }
+}
+
+/// The source [`describe`] recorded.
+pub fn described(record: &str) -> Option<(String, String)> {
+    let (blob, cite) = record.split_once(' ')?;
+    (blob != "none:").then(|| (cite.to_string(), blob.to_string()))
 }
 
 /// The conventions a file on disk gives.

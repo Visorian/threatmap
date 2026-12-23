@@ -1,0 +1,44 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://raw.githubusercontent.com/Visorian/threatmap/main/docs/schemas/impact.v1.json",
+  "title": "threatmap impact --json",
+  "type": "object",
+  "required": [
+    "schema", "tool", "repo", "base", "mergeBase", "head", "threatModel", "modelChanged",
+    "modelSections", "state", "evidence", "sections", "changes", "newFindings"
+  ],
+  "properties": {
+    "schema": { "const": "threatmap.impact/v1" },
+    "tool": { "$ref": "common.v1.json#/$defs/tool" },
+    "repo": { "type": "string" },
+    "base": {
+      "description": "The target commit, whose checks and model apply.",
+      "$ref": "common.v1.json#/$defs/revision"
+    },
+    "mergeBase": { "$ref": "common.v1.json#/$defs/revision" },
+    "head": { "$ref": "common.v1.json#/$defs/revision" },
+    "threatModel": { "type": "string" },
+    "modelChanged": { "type": "boolean" },
+    "modelSections": { "$ref": "common.v1.json#/$defs/strings" },
+    "state": { "enum": ["surface-changed", "boundary-touched", "none", "unknown"] },
+    "evidence": { "$ref": "common.v1.json#/$defs/strings", "maxItems": 6 },
+    "sections": { "type": "array", "items": { "$ref": "model.v1.json#/$defs/section" } },
+    "changes": {
+      "description": "How many entries each group of the diff has.",
+      "type": "object",
+      "additionalProperties": { "$ref": "common.v1.json#/$defs/count" }
+    },
+    "newFindings": { "$ref": "common.v1.json#/$defs/count" },
+    "gate": {
+      "description": "Present with --strict and in reports.",
+      "type": "object",
+      "required": ["verdict", "reasons"],
+      "properties": {
+        "verdict": { "enum": ["pass", "review", "fail"] },
+        "reasons": { "$ref": "common.v1.json#/$defs/strings" }
+      }
+    },
+    "diff": { "description": "Present with --strict.", "$ref": "diff.v1.json" },
+    "checks": { "description": "The checks at head. Present with --strict.", "$ref": "checks.v1.json" }
+  }
+}

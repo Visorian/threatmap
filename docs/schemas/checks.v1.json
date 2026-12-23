@@ -1,0 +1,99 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://raw.githubusercontent.com/Visorian/threatmap/main/docs/schemas/checks.v1.json",
+  "title": "threatmap flows --check --json",
+  "type": "object",
+  "required": [
+    "schema", "tool", "repos", "path_convention", "contracts_paired", "checks",
+    "calls_without_allowance", "allowances_without_call", "caller_keys_disagreeing",
+    "contracts_diverged", "contracts_unpaired", "operations_mismatched", "paths_ambiguous",
+    "paths_catch_all", "unresolved", "rules", "accepts_stale", "accepts_loose", "findings"
+  ],
+  "properties": {
+    "schema": { "const": "threatmap.checks/v1" },
+    "tool": { "$ref": "common.v1.json#/$defs/tool" },
+    "repos": { "$ref": "common.v1.json#/$defs/repos" },
+    "path_convention": { "type": "string" },
+    "contracts_paired": { "$ref": "common.v1.json#/$defs/count" },
+    "checks": {
+      "description": "Where each checks file was read. Empty when none judges the run.",
+      "$ref": "common.v1.json#/$defs/strings"
+    },
+    "calls_without_allowance": { "$ref": "#/$defs/section" },
+    "allowances_without_call": { "$ref": "#/$defs/section" },
+    "caller_keys_disagreeing": { "$ref": "#/$defs/section" },
+    "contracts_diverged": { "$ref": "#/$defs/section" },
+    "contracts_unpaired": { "$ref": "#/$defs/section" },
+    "operations_mismatched": { "$ref": "#/$defs/section" },
+    "paths_ambiguous": { "$ref": "#/$defs/section" },
+    "paths_catch_all": { "$ref": "#/$defs/section" },
+    "unresolved": { "$ref": "#/$defs/section" },
+    "rules": { "$ref": "#/$defs/section" },
+    "zones_uncovered": {
+      "description": "Present when the checks declare zones.",
+      "$ref": "#/$defs/section"
+    },
+    "accepts_stale": { "type": "array", "items": { "$ref": "#/$defs/accept" } },
+    "accepts_loose": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/accept",
+        "required": ["count", "held"],
+        "properties": {
+          "count": { "$ref": "common.v1.json#/$defs/count" },
+          "held": { "$ref": "common.v1.json#/$defs/count" }
+        }
+      }
+    },
+    "findings": {
+      "description": "How many findings fail the check.",
+      "$ref": "common.v1.json#/$defs/count"
+    }
+  },
+  "$defs": {
+    "section": {
+      "type": "object",
+      "required": ["count", "unproven", "items", "accepted"],
+      "properties": {
+        "count": { "$ref": "common.v1.json#/$defs/count" },
+        "unproven": { "$ref": "common.v1.json#/$defs/count" },
+        "items": { "type": "array", "items": { "$ref": "#/$defs/finding" } },
+        "accepted": { "type": "array", "items": { "$ref": "#/$defs/finding" } },
+        "baselined": {
+          "description": "Present with --baseline.",
+          "type": "array",
+          "items": { "$ref": "#/$defs/finding" }
+        }
+      }
+    },
+    "finding": {
+      "type": "object",
+      "required": ["id", "what", "cites", "status", "enforce", "state"],
+      "properties": {
+        "id": { "type": "string" },
+        "what": { "type": "string" },
+        "cites": { "$ref": "common.v1.json#/$defs/cites" },
+        "status": { "$ref": "common.v1.json#/$defs/status" },
+        "enforce": { "$ref": "common.v1.json#/$defs/enforce" },
+        "state": { "$ref": "common.v1.json#/$defs/state" },
+        "reason": { "type": "string" },
+        "owner": { "type": "string" },
+        "expires": { "$ref": "common.v1.json#/$defs/date" },
+        "not_accepted": { "type": "string" },
+        "rule": { "type": "string" },
+        "ref": { "type": ["string", "null"] }
+      }
+    },
+    "accept": {
+      "type": "object",
+      "required": ["id", "reason", "at"],
+      "properties": {
+        "id": { "type": "string" },
+        "reason": { "type": "string" },
+        "at": { "type": "string" },
+        "owner": { "type": "string" },
+        "expires": { "$ref": "common.v1.json#/$defs/date" }
+      }
+    }
+  }
+}

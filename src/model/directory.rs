@@ -106,9 +106,36 @@ pub(crate) fn render_directory(files: &Pages) -> Result<Pages> {
     render(files, &directory(DEFAULT, files, &mut Vec::new())?)
 }
 
-/// Fetch the model in two Git processes regardless of the number of decisions.
-/// Bound the batch *before* allocating the blob contents.
 pub(crate) fn at(repo: &str, rev: &str, path: &str) -> Result<Option<Vec<Section>>> {
+    Ok(read_at(repo, rev, path, &mut Vec::new())?.map(|(sections, _)| sections))
+}
+
+/// The model at `rev`, with the gaps [`local`] finds in a directory of working files.
+pub(super) fn review_at(
+    repo: &str,
+    rev: &str,
+    path: &str,
+    gaps: &mut Vec<String>,
+) -> Result<Option<Vec<Section>>> {
+    let Some((sections, pages)) = read_at(repo, rev, path, gaps)? else {
+        return Ok(None);
+    };
+    if !pages.is_empty() {
+        for name in stale(&pages, &sections)?.keys() {
+            gaps.push(stale_gap(path, name));
+        }
+    }
+    Ok(Some(sections))
+}
+
+/// Fetch the model in two Git processes regardless of the number of decisions.
+/// Bound the batch *before* allocating the blob contents. A single file has no pages.
+fn read_at(
+    repo: &str,
+    rev: &str,
+    path: &str,
+    gaps: &mut Vec<String>,
+) -> Result<Option<(Vec<Section>, Pages)>> {
     validate_path(path)?;
     let listed = checkout::git_bytes(
         repo,
@@ -151,7 +178,7 @@ pub(crate) fn at(repo: &str, rev: &str, path: &str) -> Result<Option<Vec<Section
     for (blob, bytes) in blobs.iter().zip(checkout::read_blobs(repo, &blobs)?) {
         let text = String::from_utf8(bytes).with_context(|| format!("{} at {rev}", blob.path))?;
         if blob.path == path {
-            return parse(&text, path, false).map(Some);
+            return Ok(Some((parse(&text, path, false)?, Pages::new())));
         }
         let name = blob
             .path
@@ -159,7 +186,18 @@ pub(crate) fn at(repo: &str, rev: &str, path: &str) -> Result<Option<Vec<Section
             .context("file outside model")?;
         pages.insert(name.to_owned(), text);
     }
-    directory(path, &pages, &mut Vec::new()).map(Some)
+    Ok(Some((directory(path, &pages, gaps)?, pages)))
+}
+
+/// The pages whose generated content differs from what their flow tables give, as they should be.
+fn stale(files: &Pages, sections: &[Section]) -> Result<Pages> {
+    let mut pages = render(files, sections)?;
+    pages.retain(|name, text| files[name] != *text);
+    Ok(pages)
+}
+
+fn stale_gap(path: &str, name: &str) -> String {
+    format!("{path}/{name} generated content is stale. Run model --sync")
 }
 
 fn budget(name: &str, size: u64, count: usize, total: &mut u64) -> Result<()> {
@@ -215,11 +253,7 @@ pub(super) fn local(path: &str, sync: bool, gaps: &mut Vec<String>) -> Result<Ve
         files.insert(name, fs::read_to_string(entry.path())?);
     }
     let sections = directory(path, &files, gaps)?;
-    let rendered = render(&files, &sections)?;
-    for (name, text) in rendered {
-        if files[&name] == text {
-            continue;
-        }
+    for (name, text) in stale(&files, &sections)? {
         if sync {
             let dest = root.join(&name);
             ensure!(
@@ -228,9 +262,7 @@ pub(super) fn local(path: &str, sync: bool, gaps: &mut Vec<String>) -> Result<Ve
             );
             fs::write(&dest, text).with_context(|| format!("update {}", dest.display()))?;
         } else {
-            gaps.push(format!(
-                "{path}/{name} generated content is stale. Run model --sync"
-            ));
+            gaps.push(stale_gap(path, &name));
         }
     }
     Ok(sections)

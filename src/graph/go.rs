@@ -128,7 +128,7 @@ pub fn extract(g: &mut Graph, files: &[&SourceFile], conv: &GoOperations, thread
                 g.coverage
                     .skipped
                     .entry(f.path.clone())
-                    .or_insert_with(|| "Go syntax error".into());
+                    .or_insert_with(|| super::skip::GO_SYNTAX.into());
             }
             let name = kids(tree.root_node())
                 .into_iter()

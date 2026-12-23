@@ -344,8 +344,10 @@ impl Accept {
 /// The rules and accept entries of one or more checks files.
 #[derive(Clone, Debug, Default)]
 pub struct Checks {
-    /// Where each file was read, with its Git blob id.
+    /// Where each file was read.
     pub origins: Vec<String>,
+    /// The SHA-256 of each file, in the order of `origins`.
+    pub digests: Vec<String>,
     pub rules: Vec<Rule>,
     pub accepts: Vec<Accept>,
     /// The zones of each file, in file order.
@@ -426,6 +428,7 @@ pub fn parse(text: &str, origin: &str) -> Result<Checks> {
     };
     let mut out = Checks {
         origins: vec![origin.to_string()],
+        digests: vec![crate::util::sha256(text.as_bytes())],
         ..Default::default()
     };
     let list = |at: &str, key: &str, v: Option<Vec<String>>| -> Result<Vec<String>> {
@@ -674,8 +677,14 @@ impl Checks {
             out.accepts.extend(c.accepts);
             out.zones.extend(c.zones);
             out.origins.extend(c.origins);
+            out.digests.extend(c.digests);
         }
         out
+    }
+
+    /// Whether any rule must hold.
+    pub fn required(&self) -> bool {
+        self.rules.iter().any(|r| r.enforce == Enforce::Required)
     }
 
     /// The zones of the checks file of `owner` (`None` for a `--checks` file), in file order.

@@ -336,7 +336,7 @@ pub fn packages(
         if manifest.is_none() && files.contains_key(p.as_str()) {
             coverage
                 .skipped
-                .insert(p.clone(), "invalid package manifest".into());
+                .insert(p.clone(), super::skip::PACKAGE_MANIFEST.into());
         }
         let field = |k: &str| manifest.as_ref().and_then(|v| v.get(k));
         for deps in [

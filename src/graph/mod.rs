@@ -187,6 +187,35 @@ pub struct Candidates {
     pub request: Option<String>,
 }
 
+/// Why an input was skipped: the text coverage records, and a stable code for it. Saved graphs hold
+/// only the text, so the code is read from it.
+pub mod skip {
+    pub const SYMBOLIC_LINK: &str = "symbolic link";
+    pub const NON_UTF8_PATH: &str = "non-UTF-8 path";
+    pub const INVALID_UTF8: &str = "invalid UTF-8";
+    pub const UNPARSED_MIDDLEWARE: &str = "middleware outside parsed sources";
+    pub const SCRIPT_SYNTAX: &str = "script syntax error";
+    pub const GO_SYNTAX: &str = "Go syntax error";
+    pub const PACKAGE_MANIFEST: &str = "invalid package manifest";
+    pub const HTTPROUTE_YAML: &str = "invalid HTTPRoute YAML";
+
+    pub fn size(size: u64, limit: u64) -> String {
+        format!("{size} bytes exceeds the {limit} byte limit")
+    }
+
+    pub fn code(text: &str) -> &'static str {
+        match text {
+            SYMBOLIC_LINK => "symbolic_link",
+            NON_UTF8_PATH => "non_utf8_path",
+            INVALID_UTF8 => "invalid_utf8",
+            UNPARSED_MIDDLEWARE => "unparsed_middleware",
+            SCRIPT_SYNTAX | GO_SYNTAX | PACKAGE_MANIFEST | HTTPROUTE_YAML => "syntax_error",
+            _ if text.ends_with(" byte limit") => "size_limit",
+            _ => "other",
+        }
+    }
+}
+
 /// Graph input selection at a revision. Reading a file does not imply every construct is modeled.
 #[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
 pub struct Coverage {
@@ -893,7 +922,7 @@ pub fn extract(
         if f.invalid_utf8 {
             g.coverage
                 .skipped
-                .insert(f.path.clone(), "invalid UTF-8".into());
+                .insert(f.path.clone(), skip::INVALID_UTF8.into());
         }
     }
     let packages = config::packages(paths, &by_path, conv, &mut g.coverage);

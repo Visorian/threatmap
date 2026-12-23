@@ -43,7 +43,21 @@ pub fn run(raw: &[String]) -> Result<ExitCode> {
     };
     let path = a.opt("threat-model").unwrap_or(model::DEFAULT);
     model::validate_path(path)?;
-    super::compare(&a, Some(path))
+    let strict = a.switch("strict");
+    let c = super::compare(&a, true)?;
+    let (report, review) = c.impact(path, strict)?;
+    if a.switch("json") {
+        let mut output = report.json()?;
+        if strict {
+            output["diff"] = c.diff_json();
+            output["checks"] = c.checks_json();
+        }
+        println!("{}", serde_json::to_string(&output)?);
+    } else {
+        report.print();
+    }
+    let fail = review || (a.switch("fail-on-new") && !c.new.is_empty());
+    Ok(ExitCode::from(u8::from(fail)))
 }
 
 pub(super) fn merge_base(repo: &str, target: &str, head: &str) -> Result<String> {
@@ -57,7 +71,7 @@ pub(super) fn merge_base(repo: &str, target: &str, head: &str) -> Result<String>
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
-pub(super) struct Report {
+pub(crate) struct Report {
     repo: String,
     base: String,
     merge_base: String,
@@ -81,6 +95,13 @@ struct Gate {
 }
 
 impl Report {
+    pub(crate) fn json(&self) -> Result<serde_json::Value> {
+        Ok(crate::report::document(
+            "impact",
+            serde_json::to_value(self)?,
+        ))
+    }
+
     pub(super) fn enforce(
         &mut self,
         d: &Diff,
@@ -92,30 +113,11 @@ impl Report {
         if self.state == "unknown" {
             reasons.push("target model unavailable".into());
         }
-        if !checks
-            .rules
-            .iter()
-            .any(|r| r.enforce == crate::checks::Enforce::Required)
-        {
+        if !checks.required() {
             reasons.push("no required rules".into());
         }
-        for (side, repos) in [("base", &d.base.repos[..1]), ("head", &d.head.repos[..])] {
-            for repo in repos {
-                let g = &repo.g;
-                if g.coverage.read == 0 || !g.nodes.iter().any(|n| n.kind != "guard") {
-                    reasons.push(format!(
-                        "{} at {side} has no interface graph to check",
-                        repo.name
-                    ));
-                }
-                if !g.coverage.skipped.is_empty() {
-                    reasons.push(format!(
-                        "{} at {side} skipped {} inputs",
-                        repo.name,
-                        g.coverage.skipped.len()
-                    ));
-                }
-            }
+        for (side, repo) in d.sides() {
+            reasons.extend(repo.gaps(side).into_iter().map(|(_, why)| why));
         }
         let failing = head.failing();
         if failing > 0 {

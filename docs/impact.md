@@ -56,7 +56,7 @@ Use `--strict` when every modeled boundary change needs a decision. It requires 
 threatmap impact --repo shop=. --base origin/main --head HEAD --strict --json
 ```
 
-The same run returns the impact summary, the full `diff`, the head `checks` under the target policy, and `gate.verdict` with `gate.reasons`. The diff and head checks share the graphs already built for impact.
+The same run returns the impact summary, the full `diff`, the head `checks` under the target policy, and `gate.verdict` with `gate.reasons`. The diff and head checks share the graphs already built for impact. [`threatmap report --base`](report.md) adds the inputs, the coverage and the model review to the same run and exits `0` whatever the verdict.
 
 | Verdict | Exit | Action |
 | --- | --- | --- |

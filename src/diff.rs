@@ -12,7 +12,7 @@
 use crate::checkout::{GraphFiles, graph_with, resolve};
 use crate::checks::{self, Checks, State};
 use crate::conventions::{self, Loaded};
-use crate::flows::{Contract, HIDDEN, Item, Link, R, Repo, Section, World, parse_db};
+use crate::flows::{Contract, HIDDEN, Item, Link, R, Repo, Report, Section, World, parse_db};
 use crate::graph::guard::implementations;
 use crate::graph::{Cite, Edge, Node, line_count};
 use crate::sources::{self, MAX_FILE_BYTES, repo_name, split_rev};
@@ -145,7 +145,13 @@ struct Diff<'a> {
     head: &'a World,
 }
 
-impl Diff<'_> {
+impl<'a> Diff<'a> {
+    /// The repositories compared, base's once and head's with those joined to it.
+    fn sides(&self) -> impl Iterator<Item = (&'static str, &'a Repo)> + use<'a> {
+        let base = self.base.repos.iter().take(1).map(|r| ("base", r));
+        base.chain(self.head.repos.iter().map(|r| ("head", r)))
+    }
+
     fn world(&self, side: Side) -> &World {
         match side {
             Side::Base => self.base,
@@ -1179,21 +1185,84 @@ fn to_json(d: &Diff, groups: &[Group], new: &[(&str, usize)], checks: &[String])
             .collect();
         out[g.key] = Value::Array(items);
     }
-    out
+    crate::report::document("diff", out)
+}
+
+/// Two revisions of a repository with the changes between them, judged by one policy.
+pub(crate) struct Comparison {
+    checkout: String,
+    /// The commit `--base` names. `impact` compares its merge base with head.
+    pub(crate) target: String,
+    base: World,
+    pub(crate) head: World,
+    pub(crate) checks: Checks,
+    findings: Report,
+    groups: Vec<Group>,
+    /// Failing findings new at head, by the title of their section, and hidden evidence.
+    new: Vec<(&'static str, usize)>,
+    /// The repository's own policy at both revisions when it judges them and the change edits it.
+    policy_edit: Option<(Checks, Checks)>,
+}
+
+impl Comparison {
+    fn diff(&self) -> Diff<'_> {
+        Diff {
+            base: &self.base,
+            head: &self.head,
+        }
+    }
+
+    pub(crate) fn sides(&self) -> Vec<(&'static str, &Repo)> {
+        self.diff().sides().collect()
+    }
+
+    pub(crate) fn diff_json(&self) -> Value {
+        to_json(&self.diff(), &self.groups, &self.new, &self.checks.origins)
+    }
+
+    pub(crate) fn checks_json(&self) -> Value {
+        self.head.report_json(&self.findings, false)
+    }
+
+    /// The impact on the target's model at `path`, with `strict` the gate's verdict, and whether
+    /// that verdict blocks.
+    pub(crate) fn impact(&self, path: &str, strict: bool) -> Result<(impact::Report, bool)> {
+        let d = self.diff();
+        let new = self.new.iter().map(|(_, n)| n).sum();
+        let mut report = impact::report(&self.checkout, path, &self.target, &d, &self.groups, new)?;
+        let policy_edit = self.policy_edit.as_ref().map(|(b, h)| (b, h));
+        let blocks = strict && report.enforce(&d, &self.checks, &self.findings, policy_edit);
+        Ok((report, blocks))
+    }
 }
 
 pub fn run(raw: &[String]) -> Result<ExitCode> {
     let Some(a) = Args::parse(raw, &SPEC)? else {
         return Ok(ExitCode::SUCCESS);
     };
-    compare(&a, None)
-}
-
-fn compare(a: &Args, model: Option<&str>) -> Result<ExitCode> {
     let max_chars = a.num("max-chars", 60_000usize)?;
     if max_chars < 1000 {
         bail!("--max-chars must be at least 1000");
     }
+    let c = compare(&a, false)?;
+    if a.switch("json") {
+        println!("{}", serde_json::to_string_pretty(&c.diff_json())?);
+    } else {
+        print!(
+            "{}",
+            truncate(
+                markdown(&c.diff(), &c.groups, &c.new, &c.checks.origins),
+                max_chars
+            )
+        );
+    }
+    let fail = a.switch("fail-on-new") && !c.new.is_empty();
+    Ok(ExitCode::from(u8::from(fail)))
+}
+
+/// Compares head with `--base`, or with `impact` with the merge base of the two under the policy
+/// `--base` carries.
+pub(crate) fn compare(a: &Args, impact: bool) -> Result<Comparison> {
     let [spec] = a.all("repo")[..] else {
         bail!("give the repository to compare as one --repo; join others with --db or --graph");
     };
@@ -1216,7 +1285,7 @@ fn compare(a: &Args, model: Option<&str>) -> Result<ExitCode> {
     };
     let target = resolve(checkout, a.req("base")?)?;
     let head_sha = resolve(checkout, a.opt("head").unwrap_or("HEAD"))?;
-    let base_sha = if model.is_some() {
+    let base_sha = if impact {
         impact::merge_base(checkout, &target, &head_sha)?
     } else {
         target.clone()
@@ -1280,6 +1349,8 @@ fn compare(a: &Args, model: Option<&str>) -> Result<ExitCode> {
             name: name.clone(),
             revision: sha.to_string(),
             g,
+            conventions: loaded.source.clone(),
+            graph_sha256: None,
             checks: None,
             evidence: Some(digests),
         }];
@@ -1380,7 +1451,7 @@ fn compare(a: &Args, model: Option<&str>) -> Result<ExitCode> {
     };
     // Diff also lists unused exceptions. They can predate the PR, so they
     // provide no evidence that the PR changed the interface.
-    if model.is_none() {
+    if !impact {
         for a in checks
             .accepts
             .iter()
@@ -1418,8 +1489,8 @@ fn compare(a: &Args, model: Option<&str>) -> Result<ExitCode> {
     };
     let base_checks = own_checks(&checks_at.0, &base_sha);
     let head_checks = own_checks(&checks_at.1, &head_sha);
-    let policies = base_checks.as_ref().zip(head_checks.as_ref());
-    if let Some((b, h)) = policies
+    let policies = base_checks.zip(head_checks);
+    if let Some((b, h)) = &policies
         && !(b.zones.is_empty() && h.zones.is_empty())
     {
         groups.push(Group {
@@ -1490,8 +1561,7 @@ fn compare(a: &Args, model: Option<&str>) -> Result<ExitCode> {
             ),
         },
     ]);
-    // Failing findings new at head, by the title of their section, and hidden evidence.
-    let mut new: Vec<(&str, usize)> = rh
+    let mut new: Vec<(&'static str, usize)> = rh
         .sections
         .iter()
         .map(|s| {
@@ -1513,45 +1583,18 @@ fn compare(a: &Args, model: Option<&str>) -> Result<ExitCode> {
             .count(),
     ));
     new.retain(|(_, n)| *n > 0);
-    let mut fail = a.switch("fail-on-new") && !new.is_empty();
-    if let Some(path) = model {
-        let mut report = impact::report(
-            checkout,
-            path,
-            &target,
-            &d,
-            &groups,
-            new.iter().map(|(_, n)| n).sum(),
-        )?;
-        let strict = a.switch("strict");
-        let policy_edit = policies.filter(|_| {
-            a.opt("checks").is_none() && checks_at.1.is_some() && checks_at.0 != checks_at.1
-        });
-        fail |= strict && report.enforce(&d, &checks, &rh, policy_edit);
-        if a.switch("json") {
-            let mut output = serde_json::to_value(&report)?;
-            if strict {
-                output["diff"] = to_json(&d, &groups, &new, &checks.origins);
-                output["checks"] = head.report_json(&rh, false);
-            }
-            println!("{}", serde_json::to_string(&output)?);
-        } else {
-            report.print();
-        }
-    } else if a.switch("json") {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&to_json(&d, &groups, &new, &checks.origins))?
-        );
-    } else {
-        print!(
-            "{}",
-            truncate(markdown(&d, &groups, &new, &checks.origins), max_chars)
-        );
-    }
-    Ok(if fail {
-        ExitCode::from(1)
-    } else {
-        ExitCode::SUCCESS
+    let policy_edit = policies.filter(|_| {
+        a.opt("checks").is_none() && checks_at.1.is_some() && checks_at.0 != checks_at.1
+    });
+    Ok(Comparison {
+        checkout: checkout.to_string(),
+        target,
+        base,
+        head,
+        checks,
+        findings: rh,
+        groups,
+        new,
+        policy_edit,
     })
 }

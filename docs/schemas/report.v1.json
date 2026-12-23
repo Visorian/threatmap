@@ -1,0 +1,131 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://raw.githubusercontent.com/Visorian/threatmap/main/docs/schemas/report.v1.json",
+  "title": "threatmap report",
+  "description": "Later versions of Threatmap can add fields and sections. Ignore the ones you do not know.",
+  "type": "object",
+  "required": ["schema", "tool", "inputs", "coverage", "checks", "model", "gaps"],
+  "properties": {
+    "schema": { "const": "threatmap.report/v1" },
+    "tool": { "$ref": "common.v1.json#/$defs/tool" },
+    "inputs": {
+      "type": "object",
+      "required": ["repos", "checks", "threat_model"],
+      "properties": {
+        "revisions": {
+          "description": "Present with --base. The target supplies the checks and the model. The merge base is compared with head.",
+          "type": "object",
+          "required": ["target", "merge_base", "head"],
+          "properties": {
+            "target": { "$ref": "common.v1.json#/$defs/revision" },
+            "merge_base": { "$ref": "common.v1.json#/$defs/revision" },
+            "head": { "$ref": "common.v1.json#/$defs/revision" }
+          }
+        },
+        "repos": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "object",
+            "required": ["name", "at", "revision", "conventions", "graph_sha256"],
+            "properties": {
+              "name": { "type": "string" },
+              "at": { "$ref": "common.v1.json#/$defs/side" },
+              "revision": { "$ref": "common.v1.json#/$defs/revision" },
+              "conventions": {
+                "description": "The conventions file and its Git blob ID, or null without one.",
+                "type": ["object", "null"],
+                "required": ["source", "blob"],
+                "properties": {
+                  "source": { "type": "string" },
+                  "blob": { "$ref": "common.v1.json#/$defs/revision" }
+                }
+              },
+              "graph_sha256": {
+                "description": "The digest of the graph file --graph read, or null.",
+                "anyOf": [{ "$ref": "common.v1.json#/$defs/sha256" }, { "type": "null" }]
+              }
+            }
+          }
+        },
+        "checks": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["source", "sha256"],
+            "properties": {
+              "source": { "type": "string" },
+              "sha256": { "$ref": "common.v1.json#/$defs/sha256" }
+            }
+          }
+        },
+        "threat_model": {
+          "description": "Null when the run has no checkout to read a model from.",
+          "type": ["object", "null"],
+          "required": ["path", "repo", "revision", "object"],
+          "properties": {
+            "path": { "type": "string" },
+            "repo": { "type": "string" },
+            "revision": { "$ref": "common.v1.json#/$defs/revision" },
+            "object": {
+              "description": "The Git object ID of the file or directory, or null when the revision has none.",
+              "anyOf": [{ "$ref": "common.v1.json#/$defs/revision" }, { "type": "null" }]
+            }
+          }
+        }
+      }
+    },
+    "coverage": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["name", "at", "tracked", "selected", "read", "skipped"],
+        "properties": {
+          "name": { "type": "string" },
+          "at": { "$ref": "common.v1.json#/$defs/side" },
+          "tracked": { "$ref": "common.v1.json#/$defs/count" },
+          "selected": { "$ref": "common.v1.json#/$defs/count" },
+          "read": { "$ref": "common.v1.json#/$defs/count" },
+          "skipped": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": ["path", "code", "reason"],
+              "properties": {
+                "path": { "type": "string" },
+                "code": {
+                  "description": "syntax_error, size_limit, symbolic_link, invalid_utf8, non_utf8_path, unparsed_middleware or other. Later versions can add codes.",
+                  "type": "string"
+                },
+                "reason": { "type": "string" }
+              }
+            }
+          }
+        }
+      }
+    },
+    "checks": { "$ref": "checks.v1.json" },
+    "model": {
+      "description": "Null when it could not be read. gaps then says why.",
+      "anyOf": [{ "$ref": "model.v1.json" }, { "type": "null" }]
+    },
+    "gaps": {
+      "description": "What the report could not cover.",
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["code", "what"],
+        "properties": {
+          "code": {
+            "description": "graph_empty, inputs_skipped, checks_missing, model_missing, model_invalid, model_unavailable or evidence_unavailable. Later versions can add codes.",
+            "type": "string"
+          },
+          "what": { "type": "string" }
+        }
+      }
+    },
+    "impact": { "description": "Present with --base.", "$ref": "impact.v1.json", "required": ["gate"] },
+    "diff": { "description": "Present with --base.", "$ref": "diff.v1.json" }
+  },
+  "dependentRequired": { "impact": ["diff"], "diff": ["impact"] }
+}

@@ -125,7 +125,7 @@ pub fn tracked_blobs(
                 if graph::wanted(&path, conv) || graph::guard::middleware(&path, conv) {
                     coverage
                         .skipped
-                        .insert(path.into_owned(), "symbolic link".into());
+                        .insert(path.into_owned(), graph::skip::SYMBOLIC_LINK.into());
                 }
             }
             continue;
@@ -149,7 +149,7 @@ pub fn tracked_blobs(
                 coverage.selected += 1;
                 coverage.skipped.insert(
                     path_bytes.escape_ascii().to_string(),
-                    "non-UTF-8 path".into(),
+                    graph::skip::NON_UTF8_PATH.into(),
                 );
             }
             #[cfg(feature = "full")]
@@ -179,9 +179,9 @@ pub fn tracked_blobs(
                 coverage.read += 1;
             } else {
                 let reason = if size > limit {
-                    format!("{size} bytes exceeds the {limit} byte limit")
+                    graph::skip::size(size, limit)
                 } else {
-                    "middleware outside parsed sources".into()
+                    graph::skip::UNPARSED_MIDDLEWARE.into()
                 };
                 coverage.skipped.insert(path.to_string(), reason);
             }
@@ -488,7 +488,7 @@ pub fn graph_run(raw: &[String]) -> Result<()> {
             },
             str::to_string,
         );
-        crate::sources::write(Path::new(out), &name, &sha, &loaded, &g)?;
+        crate::sources::write(Path::new(out), &name, &sha, &loaded.source, &g)?;
         eprintln!("wrote the graph of {name} to {out}");
         return Ok(());
     }

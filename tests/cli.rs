@@ -50,6 +50,8 @@ mod matching;
 mod mcp;
 #[path = "cli/model.rs"]
 mod model;
+#[path = "cli/report.rs"]
+mod report;
 #[path = "cli/routing.rs"]
 mod routing;
 #[path = "cli/zones.rs"]

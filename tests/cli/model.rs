@@ -1,6 +1,6 @@
 use super::*;
 
-const LIVE: &str = r#"### TM-05 Audit exports
+pub(crate) const LIVE: &str = r#"### TM-05 Audit exports
 
 Status: active
 Asset: Order export log

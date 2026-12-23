@@ -10,6 +10,7 @@
 use crate::checks::{self, Checks, Enforce, State, Status, Zone, zone_of};
 use crate::graph::router::Router;
 use crate::graph::{Cite, Graph, Node, is_catch_all, pieces, radix_route, reach, routers};
+use crate::report::document;
 #[cfg(feature = "full")]
 use crate::snapshot::Workspace;
 use crate::sources;
@@ -121,11 +122,41 @@ pub struct Repo {
     pub name: String,
     pub revision: String,
     pub g: Graph,
+    /// Where the conventions of the graph were read, and the file's blob id.
+    pub conventions: Option<(String, String)>,
+    /// The SHA-256 of the graph file it was read from.
+    pub graph_sha256: Option<String>,
     /// The checks file the revision carries, if any.
     pub checks: Option<Checks>,
     /// The digests of the evidence selectors the checks in force name in it, for a graph built
     /// from a checkout; `None` for one read from a workspace or a graph file.
     pub evidence: Option<crate::evidence::Digests>,
+}
+
+impl Repo {
+    /// Why the graph may miss interfaces, each with a stable code. `at` names the side of a
+    /// comparison.
+    pub fn gaps(&self, at: &str) -> Vec<(&'static str, String)> {
+        let mut out = Vec::new();
+        let g = &self.g;
+        if g.coverage.read == 0 || !g.nodes.iter().any(|n| n.kind != "guard") {
+            out.push((
+                "graph_empty",
+                format!("{} at {at} has no interface graph to check", self.name),
+            ));
+        }
+        if !g.coverage.skipped.is_empty() {
+            out.push((
+                "inputs_skipped",
+                format!(
+                    "{} at {at} skipped {} inputs",
+                    self.name,
+                    g.coverage.skipped.len()
+                ),
+            ));
+        }
+        out
+    }
 }
 
 /// A repository's OpenAPI operation templates, and the operations of each.
@@ -216,6 +247,8 @@ fn load_one(name: &str, dir: &Path, own_checks: bool) -> Result<Repo> {
         name: name.to_string(),
         revision: snap.meta.revision.clone(),
         g: snap.graph()?,
+        conventions: snapshot_conventions(&snap.meta),
+        graph_sha256: None,
         checks: if own_checks {
             snapshot_checks(&snap.meta)?
         } else {
@@ -223,6 +256,12 @@ fn load_one(name: &str, dir: &Path, own_checks: bool) -> Result<Repo> {
         },
         evidence: None,
     })
+}
+
+#[cfg(feature = "full")]
+/// The conventions a snapshot's graph was extracted with.
+pub fn snapshot_conventions(meta: &crate::snapshot::Meta) -> Option<(String, String)> {
+    crate::conventions::described(meta.conventions.as_deref()?)
 }
 
 #[cfg(feature = "full")]
@@ -992,7 +1031,7 @@ impl World {
                 })
             })
             .collect();
-        json!({"repos": self.repos_json(), "links": links})
+        document("flows", json!({"repos": self.repos_json(), "links": links}))
     }
 
     pub fn flows_text(&self, links: &[(usize, &Link)]) -> String {
@@ -1488,6 +1527,13 @@ impl World {
         })
     }
 
+    /// The report of `flows --check`, which leaves out accept entries only `diff` can hold.
+    pub fn consistency(&self, checks: &Checks) -> Result<Report> {
+        let mut report = self.report(checks, true)?;
+        report.unheld.retain(|(a, _)| !a.id.starts_with(HIDDEN));
+        Ok(report)
+    }
+
     /// Services and gateways the zones of a checks file put in no zone: those of the graph of
     /// the repository whose file it is, or of every repository for a `--checks` file.
     fn unzoned(&self, checks: &Checks) -> Vec<Item> {
@@ -1595,7 +1641,7 @@ impl World {
         out.insert("accepts_stale".into(), list(false));
         out.insert("accepts_loose".into(), list(true));
         out.insert("findings".into(), json!(report.failing()));
-        Value::Object(out)
+        document("checks", Value::Object(out))
     }
 
     /// The report as text; with a baseline, findings it holds are listed after the others.
@@ -1923,9 +1969,7 @@ pub fn answer(
         if from.is_some() || to.is_some() {
             bail!("the consistency report covers every link; leave out from and to");
         }
-        let mut report = w.report(checks, true)?;
-        report.unheld.retain(|(a, _)| !a.id.starts_with(HIDDEN));
-        return Ok(w.report_json(&report, false));
+        return Ok(w.report_json(&w.consistency(checks)?, false));
     }
     let from = from.map(|s| w.select(s)).transpose()?;
     let to = to.map(|s| w.select(s)).transpose()?;
@@ -1991,8 +2035,7 @@ pub fn run(raw: &[String]) -> Result<ExitCode> {
     let w = World::new(repos);
     let mut fails = false;
     let text = if check {
-        let mut report = w.report(&checks, true)?;
-        report.unheld.retain(|(a, _)| !a.id.starts_with(HIDDEN));
+        let mut report = w.consistency(&checks)?;
         if let Some(ids) = &baseline {
             report.baseline(ids);
         }

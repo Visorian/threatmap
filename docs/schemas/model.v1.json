@@ -1,0 +1,58 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://raw.githubusercontent.com/Visorian/threatmap/main/docs/schemas/model.v1.json",
+  "title": "threatmap model --json",
+  "type": "object",
+  "required": ["schema", "tool", "date", "sections", "gaps"],
+  "properties": {
+    "schema": { "const": "threatmap.model/v1" },
+    "tool": { "$ref": "common.v1.json#/$defs/tool" },
+    "date": {
+      "description": "The UTC day the deadlines were compared with.",
+      "$ref": "common.v1.json#/$defs/date"
+    },
+    "sections": { "type": "array", "items": { "$ref": "#/$defs/section" } },
+    "gaps": {
+      "description": "What the records lack. Empty when the review found nothing.",
+      "$ref": "common.v1.json#/$defs/strings"
+    }
+  },
+  "$defs": {
+    "section": {
+      "type": "object",
+      "required": ["id", "title", "line", "source", "code", "tests", "rules"],
+      "properties": {
+        "id": { "type": "string" },
+        "title": { "type": "string" },
+        "line": { "type": "integer", "minimum": 1 },
+        "source": { "type": "string" },
+        "flows": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["from", "to", "channel", "authority"],
+            "properties": {
+              "from": { "type": "string" },
+              "to": { "type": "string" },
+              "channel": { "type": "string" },
+              "authority": { "type": "string" }
+            }
+          }
+        },
+        "code": {
+          "description": "The mapped globs. In impact documents, the changed paths they match.",
+          "$ref": "common.v1.json#/$defs/strings"
+        },
+        "tests": {
+          "description": "As code.",
+          "$ref": "common.v1.json#/$defs/strings"
+        },
+        "rules": {
+          "description": "In impact documents, the rules with changed findings that cite the section.",
+          "$ref": "common.v1.json#/$defs/strings"
+        },
+        "fields": { "type": "object", "additionalProperties": { "type": "string" } }
+      }
+    }
+  }
+}
