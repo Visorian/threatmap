@@ -1615,15 +1615,26 @@ scopes = "Scopes"
         r#"package shop
 type Scope string
 type Grants []Scope
+func (g Grants) Add(s Scope) Grants { return append(g, s) }
 type Op struct { Name, Method, Path string; Scopes any }
 const read = "view"
+var defaults = map[string]Scope{"basic": read}
 var List = Op{Name: "List", Method: "GET", Path: "/", Scopes: append(Grants{Scope(read)}, "list")}
 var Edit = Op{Name: "Edit", Method: "POST", Path: "/", Scopes: []map[string]bool{{"write": true}}}
+var Send = Op{Name: "Send", Method: "PUT", Path: "/", Scopes: &Grants{"send"}}
+var Sync = Op{Name: "Sync", Method: "PATCH", Path: "/", Scopes: Grants{"sync"}.Add("push")}
+var Audit = Op{Name: "Audit", Method: "GET", Path: "/", Scopes: []string{"log:" + string(read), string(defaults["basic"])}}
 "#,
     );
     commit_all(&repo, "Go operation scopes");
     let g = Lines::of(&repo);
-    for (name, scopes) in [("List", "view list"), ("Edit", "write")] {
+    for (name, scopes) in [
+        ("List", "view list"),
+        ("Edit", "write"),
+        ("Send", "send"),
+        ("Sync", "sync push"),
+        ("Audit", "log: view basic"),
+    ] {
         let op = g.node(&format!("operation:go::{name}"));
         assert!(
             op["detail"]

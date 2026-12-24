@@ -104,15 +104,31 @@ fn field(e: &E) -> Option<Value> {
 }
 
 fn collect_scopes(e: &E, scopes: &mut Vec<Value>) {
+    if let Some(v) = value(e, 0) {
+        scopes.push(v);
+        return;
+    }
+    let mut visit = |e: &E| collect_scopes(e, scopes);
     match e {
-        E::CompositeLit(c) => elements(&c.val, &mut |e| collect_scopes(e, scopes)),
+        E::CompositeLit(c) => elements(&c.val, &mut visit),
         E::Call(call) => {
-            for arg in &call.args {
-                collect_scopes(arg, scopes);
+            visit(&call.func);
+            call.args.iter().for_each(visit);
+        }
+        E::Selector(s) => visit(&s.x),
+        E::Paren(p) => visit(&p.expr),
+        E::Star(s) => visit(&s.right),
+        E::Operation(op) => {
+            visit(&op.x);
+            if let Some(y) = &op.y {
+                visit(y);
             }
         }
-        E::Paren(p) => collect_scopes(&p.expr, scopes),
-        _ => scopes.extend(value(e, 0)),
+        E::Index(i) => {
+            visit(&i.left);
+            visit(&i.index);
+        }
+        _ => {}
     }
 }
 
