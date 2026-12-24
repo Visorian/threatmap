@@ -6,6 +6,7 @@ use gosyn::ast::{self, Declaration, Element, Expression as E, Statement as S};
 use gosyn::token::{LitKind, Operator};
 
 pub(super) fn parse(text: &str) -> Option<Box<Parsed>> {
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     let file = gosyn::parse_source(text).ok()?;
     let mut scan = Scan {
         // gosyn positions count Unicode scalar values, not UTF-8 bytes.
@@ -87,19 +88,43 @@ fn value(e: &E, depth: usize) -> Option<Value> {
             value(&op.x, depth + 1)?,
             value(op.y.as_ref()?, depth + 1)?,
         )))),
-        E::CompositeLit(lit) if matches!(&*lit.typ, E::TypeArray(_) | E::TypeSlice(_)) => {
-            Some(Value::List(
-                lit.val
-                    .values
-                    .iter()
-                    .filter_map(|item| match &item.val {
-                        Element::Expr(e) => value(e, depth + 1),
-                        _ => None,
-                    })
-                    .collect(),
-            ))
-        }
         _ => None,
+    }
+}
+
+/// A scope field can contain several strings wrapped in named types, calls or
+/// nested literals. Keep them separate from values used as a path or method.
+fn field(e: &E) -> Option<Value> {
+    if let Some(v) = value(e, 0) {
+        return Some(v);
+    }
+    let mut scopes = Vec::new();
+    collect_scopes(e, &mut scopes);
+    (!scopes.is_empty()).then_some(Value::List(scopes))
+}
+
+fn collect_scopes(e: &E, scopes: &mut Vec<Value>) {
+    match e {
+        E::CompositeLit(c) => elements(&c.val, &mut |e| collect_scopes(e, scopes)),
+        E::Call(call) => {
+            for arg in &call.args {
+                collect_scopes(arg, scopes);
+            }
+        }
+        E::Paren(p) => collect_scopes(&p.expr, scopes),
+        _ => scopes.extend(value(e, 0)),
+    }
+}
+
+/// Visit map keys and values, including literals whose type Go infers.
+fn elements(lit: &ast::LiteralValue, visit: &mut impl FnMut(&E)) {
+    for item in &lit.values {
+        for part in item.key.iter().chain([&item.val]) {
+            match part {
+                Element::Expr(e) => visit(e),
+                Element::LitValue(v) => elements(v, visit),
+            }
+        }
     }
 }
 
@@ -155,7 +180,7 @@ impl Scan {
                 else {
                     return None;
                 };
-                Some((k.name.clone(), value(v, 0)?))
+                Some((k.name.clone(), field(v)?))
             })
             .collect();
         self.out.literals.push(Literal {
@@ -165,17 +190,6 @@ impl Scan {
             start: self.line(lit.typ.pos()),
             end: self.line(lit.val.pos.1),
         });
-    }
-
-    fn elements(&mut self, lit: &ast::LiteralValue) {
-        for item in &lit.values {
-            for part in item.key.iter().chain([&item.val]) {
-                match part {
-                    Element::Expr(e) => self.expr(e, None),
-                    Element::LitValue(v) => self.elements(v),
-                }
-            }
-        }
     }
 
     fn expressions(&mut self, exprs: &[E]) {
@@ -199,7 +213,7 @@ impl Scan {
         match e {
             E::CompositeLit(c) => {
                 self.literal(c, var);
-                self.elements(&c.val);
+                elements(&c.val, &mut |e| self.expr(e, None));
             }
             E::Ident(id) => self.refs.push(Reference {
                 qualifier: None,

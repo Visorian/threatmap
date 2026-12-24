@@ -1571,14 +1571,14 @@ var write = new(Op{
     write(
         &repo,
         "service.go",
-        r#"package shop
+        "\u{feff}package shop
 type Service[T any] struct{ ID T }
 func (s Service[T]) Invoke[U any](x U) *Op {
     // write
-    println("write")
+    println(\"write\")
     return write
 }
-"#,
+",
     );
     write(&repo, "broken.go", "package shop\nfunc broken(");
     commit_all(&repo, "Go generic method and initialized pointer");
@@ -1593,4 +1593,44 @@ func (s Service[T]) Invoke[U any](x U) *Op {
         ["module:service.go -> operation:go::Write at service.go:[6,6]"]
     );
     assert_eq!(&g[1..], conventions::graph(&repo, &["--threads", "1"]));
+}
+
+#[test]
+fn go_operation_scopes_include_nested_literals_and_conversions() {
+    let tmp = TempDir::new("go-scopes");
+    let repo = tmp.path("shop");
+    checks::init(
+        &repo,
+        r#"[go.operations]
+type = "Op"
+name = "Name"
+method = "Method"
+path = "Path"
+scopes = "Scopes"
+"#,
+    );
+    write(
+        &repo,
+        "ops.go",
+        r#"package shop
+type Scope string
+type Grants []Scope
+type Op struct { Name, Method, Path string; Scopes any }
+const read = "view"
+var List = Op{Name: "List", Method: "GET", Path: "/", Scopes: append(Grants{Scope(read)}, "list")}
+var Edit = Op{Name: "Edit", Method: "POST", Path: "/", Scopes: []map[string]bool{{"write": true}}}
+"#,
+    );
+    commit_all(&repo, "Go operation scopes");
+    let g = Lines::of(&repo);
+    for (name, scopes) in [("List", "view list"), ("Edit", "write")] {
+        let op = g.node(&format!("operation:go::{name}"));
+        assert!(
+            op["detail"]
+                .as_str()
+                .unwrap()
+                .contains(&format!("scopes {scopes};")),
+            "{op}"
+        );
+    }
 }
