@@ -1,11 +1,12 @@
 //! Go rules: an operation table of composite literals of the struct type the conventions name,
 //! the functions that use its operations, and command maps keyed by operation name.
 
-use super::config::is_below;
+use super::config::{dir_of as dir, is_below};
 use super::{Cite, Graph, Node, SourceFile, parse_template, render};
 use crate::conventions::GoOperations;
 use std::collections::{BTreeMap, HashMap};
-use tree_sitter::{Node as TsNode, Tree};
+
+mod parse;
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 struct Package<'a> {
@@ -15,86 +16,83 @@ struct Package<'a> {
 
 struct GoFile<'a> {
     f: &'a SourceFile,
-    tree: &'a Tree,
+    parsed: &'a Parsed,
     package: Package<'a>,
 }
 
-fn kids<'t>(n: TsNode<'t>) -> Vec<TsNode<'t>> {
-    let mut c = n.walk();
-    n.named_children(&mut c).collect()
+#[derive(Default)]
+pub(super) struct Parsed {
+    package: String,
+    imports: Vec<(Option<String>, String)>,
+    bindings: HashMap<String, Value>,
+    literals: Vec<Literal>,
+    functions: Vec<(String, Vec<Reference>)>,
+    maps: Vec<Vec<Command>>,
 }
 
-fn all_of<'t>(n: TsNode<'t>, kind: &str, out: &mut Vec<TsNode<'t>>) {
-    super::all_of(n, &[kind], out);
+struct Literal {
+    typ: String,
+    fields: HashMap<String, Value>,
+    var: Option<String>,
+    start: usize,
+    end: usize,
 }
 
-fn dir(p: &str) -> &str {
-    p.rsplit_once('/').map_or("", |(d, _)| d)
+struct Reference {
+    qualifier: Option<String>,
+    name: String,
+    line: usize,
 }
 
-/// Constants and variables declared in one package, by name.
-type Scope<'a> = HashMap<String, (usize, TsNode<'a>)>;
+struct Command {
+    key: Value,
+    value: Value,
+    start: usize,
+    end: usize,
+}
 
-/// The string a constant expression evaluates to: literals, `+` and names of the package.
-fn eval(files: &[GoFile], scope: &Scope, fi: usize, n: TsNode, depth: usize) -> Option<String> {
-    if depth > 20 {
-        return None;
-    }
-    let src = &files[fi].f.text;
-    let t = &src[n.byte_range()];
-    match n.kind() {
-        "interpreted_string_literal" => {
-            let inner = &t[1..t.len() - 1];
-            Some(inner.replace("\\\"", "\"").replace("\\\\", "\\"))
+enum Value {
+    Text(String),
+    Name(String),
+    Add(Box<(Value, Value)>),
+    List(Vec<Value>),
+}
+
+type Scope<'a> = HashMap<&'a str, &'a Value>;
+
+impl Value {
+    fn eval(&self, scope: &Scope, depth: usize) -> Option<String> {
+        if depth > 20 {
+            return None;
         }
-        "raw_string_literal" => Some(t[1..t.len() - 1].to_string()),
-        "binary_expression" => {
-            let (l, r) = (
-                n.child_by_field_name("left")?,
-                n.child_by_field_name("right")?,
-            );
-            Some(eval(files, scope, fi, l, depth + 1)? + &eval(files, scope, fi, r, depth + 1)?)
-        }
-        "parenthesized_expression" | "literal_element" => {
-            eval(files, scope, fi, kids(n).into_iter().next()?, depth + 1)
-        }
-        "identifier" => {
-            let (f2, v) = scope.get(t)?;
-            eval(files, scope, *f2, *v, depth + 1)
-        }
-        "selector_expression" => {
-            let (o, f) = (
-                n.child_by_field_name("operand")?,
-                n.child_by_field_name("field")?,
-            );
-            if &src[o.byte_range()] != "http" {
-                return None;
+        match self {
+            Self::Text(s) => Some(s.clone()),
+            Self::Name(name) => scope.get(name.as_str())?.eval(scope, depth + 1),
+            Self::Add(pair) => {
+                Some(pair.0.eval(scope, depth + 1)? + &pair.1.eval(scope, depth + 1)?)
             }
-            let m = src[f.byte_range()].strip_prefix("Method")?;
-            Some(m.to_ascii_uppercase())
+            Self::List(_) => None,
         }
-        _ => None,
+    }
+
+    fn scopes(&self, scope: &Scope) -> String {
+        let values = match self {
+            Self::List(values) => values.as_slice(),
+            other => std::slice::from_ref(other),
+        };
+        values
+            .iter()
+            .filter_map(|v| v.eval(scope, 0))
+            .collect::<Vec<_>>()
+            .join(" ")
     }
 }
 
-/// Key and value of a keyed element, unwrapping `literal_element`.
-fn keyed<'t>(e: TsNode<'t>) -> Option<(TsNode<'t>, TsNode<'t>)> {
-    let k = kids(e);
-    let unwrap = |x: TsNode<'t>| {
-        if x.kind() == "literal_element" {
-            kids(x).into_iter().next().unwrap_or(x)
-        } else {
-            x
-        }
-    };
-    Some((unwrap(*k.first()?), unwrap(*k.get(1)?)))
-}
-
-fn cite(f: &SourceFile, n: TsNode) -> Cite {
+fn cite(f: &SourceFile, start: usize, end: usize) -> Cite {
     Cite {
         file: f.path.clone(),
-        start: n.start_position().row + 1,
-        end: n.end_position().row + 1,
+        start,
+        end,
     }
 }
 
@@ -119,31 +117,40 @@ pub fn extract(g: &mut Graph, files: &[&SourceFile], conv: &GoOperations, thread
         .copied()
         .filter(|f| f.path.ends_with(".go") && !super::is_test(&f.path))
         .collect();
-    let trees = super::parse(&todo, &tree_sitter_go::LANGUAGE.into(), threads);
-    let gofiles: Vec<GoFile> = todo
+    let parsed = super::par_map(
+        &todo,
+        threads,
+        |f| f.text.len(),
+        || (),
+        |_, _, &f| {
+            f.go.get_or_init(|| {
+                // gosyn recurses through nested expressions and types.
+                let stack_per_byte = if cfg!(debug_assertions) { 65536 } else { 8192 };
+                super::syntax::with_parse_stack(&f.text, stack_per_byte, || parse::parse(&f.text))
+                    .flatten()
+            })
+            .as_deref()
+        },
+    );
+    let gofiles: Vec<_> = todo
         .into_iter()
-        .zip(trees)
-        .map(|(f, tree)| {
-            if tree.root_node().has_error() {
+        .zip(parsed)
+        .filter_map(|(f, parsed)| {
+            let Some(parsed) = parsed else {
                 g.coverage
                     .skipped
                     .entry(f.path.clone())
                     .or_insert_with(|| super::skip::GO_SYNTAX.into());
-            }
-            let name = kids(tree.root_node())
-                .into_iter()
-                .find(|n| n.kind() == "package_clause")
-                .and_then(|p| p.named_child(0))
-                .map(|n| &f.text[n.byte_range()])
-                .unwrap_or_default();
-            GoFile {
+                return None;
+            };
+            Some(GoFile {
                 f,
-                tree,
+                parsed,
                 package: Package {
                     directory: dir(&f.path),
-                    name,
+                    name: &parsed.package,
                 },
-            }
+            })
         })
         .collect();
     if gofiles.is_empty() {
@@ -160,7 +167,7 @@ pub fn extract(g: &mut Graph, files: &[&SourceFile], conv: &GoOperations, thread
     // one directory. Keep every name at its import path and isolate declarations.
     let mut packages: HashMap<String, Vec<Package>> = HashMap::new();
     let mut scopes: BTreeMap<Package, Scope> = BTreeMap::new();
-    for (fi, gf) in gofiles.iter().enumerate() {
+    for gf in &gofiles {
         let directory = gf.package.directory;
         let scope = scopes.entry(gf.package).or_insert_with(|| {
             if let Some((root, name)) = module(&gf.f.path) {
@@ -174,63 +181,30 @@ pub fn extract(g: &mut Graph, files: &[&SourceFile], conv: &GoOperations, thread
             }
             Scope::new()
         });
-        for decl in kids(gf.tree.root_node()) {
-            if !matches!(decl.kind(), "const_declaration" | "var_declaration") {
-                continue;
-            }
-            let mut specs = Vec::new();
-            all_of(decl, "const_spec", &mut specs);
-            all_of(decl, "var_spec", &mut specs);
-            for s in specs {
-                let names: Vec<TsNode> = kids(s)
-                    .into_iter()
-                    .filter(|k| k.kind() == "identifier")
-                    .collect();
-                let values = s.child_by_field_name("value").map(kids).unwrap_or_default();
-                for (n, v) in names.iter().zip(values) {
-                    scope.insert(gf.f.text[n.byte_range()].to_string(), (fi, v));
-                }
-            }
-        }
+        scope.extend(gf.parsed.bindings.iter().map(|(k, v)| (k.as_str(), v)));
     }
 
     // Commands refer to operations by name. Go references use package variables.
     let mut ops: HashMap<String, Vec<usize>> = HashMap::new();
     let mut vars: HashMap<(Package, &str), usize> = HashMap::new();
-    for (fi, gf) in gofiles.iter().enumerate() {
+    for gf in &gofiles {
         let scope = &scopes[&gf.package];
-        let mut lits = Vec::new();
-        all_of(gf.tree.root_node(), "composite_literal", &mut lits);
-        for c in lits {
-            let Some(ty) = c.child_by_field_name("type") else {
-                continue;
-            };
-            let ty = &gf.f.text[ty.byte_range()];
-            if ty != conv.type_name
+        for lit in &gf.parsed.literals {
+            let ty = &lit.typ;
+            if ty != &conv.type_name
                 && !ty
-                    .strip_suffix(conv.type_name.as_str())
+                    .strip_suffix(&conv.type_name)
                     .is_some_and(|r| r.ends_with('.'))
             {
                 continue;
             }
-            let Some(body) = c.child_by_field_name("body") else {
-                continue;
-            };
-            let mut fields: HashMap<&str, TsNode> = HashMap::new();
-            for e in kids(body) {
-                if e.kind() == "keyed_element"
-                    && let Some((k, v)) = keyed(e)
-                {
-                    fields.insert(&gf.f.text[k.byte_range()], v);
-                }
-            }
-            let get = |k: &str| fields.get(k).and_then(|v| eval(&gofiles, scope, fi, *v, 0));
+            let get = |k: &str| lit.fields.get(k)?.eval(scope, 0);
             let (Some(name), Some(method), Some(path)) =
                 (get(&conv.name), get(&conv.method), get(&conv.path))
             else {
                 g.unresolved(
                     "go.operation",
-                    cite(gf.f, c),
+                    cite(gf.f, lit.start, lit.end),
                     format!(
                         "the operation's {}, {} or {} is not a constant string",
                         conv.name, conv.method, conv.path
@@ -242,36 +216,10 @@ pub fn extract(g: &mut Graph, files: &[&SourceFile], conv: &GoOperations, thread
             let scopes_text = conv
                 .scopes
                 .as_deref()
-                .and_then(|k| fields.get(k))
-                .map(|v| {
-                    let mut lits = Vec::new();
-                    super::all_of(
-                        *v,
-                        &[
-                            "identifier",
-                            "interpreted_string_literal",
-                            "raw_string_literal",
-                        ],
-                        &mut lits,
-                    );
-                    lits.iter()
-                        .filter_map(|x| eval(&gofiles, scope, fi, *x, 0))
-                        .collect::<Vec<_>>()
-                        .join(" ")
-                })
+                .and_then(|k| lit.fields.get(k))
+                .map(|v| v.scopes(scope))
                 .unwrap_or_default();
-            let var = c
-                .parent()
-                .and_then(|p| {
-                    if p.kind() == "expression_list" {
-                        p.parent()
-                    } else {
-                        Some(p)
-                    }
-                })
-                .filter(|p| p.kind() == "var_spec")
-                .and_then(|s| kids(s).into_iter().find(|k| k.kind() == "identifier"))
-                .map(|n| &gf.f.text[n.byte_range()]);
+            let var = lit.var.as_deref();
             let id = g.node(Node {
                 kind: "operation".into(),
                 // Same-named operations of different packages stay apart.
@@ -281,7 +229,7 @@ pub fn extract(g: &mut Graph, files: &[&SourceFile], conv: &GoOperations, thread
                 path: Some(render(&parse_template(&path))),
                 name: Some(name.clone()),
                 blob: None,
-                cite: cite(gf.f, c),
+                cite: cite(gf.f, lit.start, lit.end),
                 rule: "go.operation".into(),
                 detail: format!(
                     "{path}; scopes {scopes_text}{}",
@@ -299,55 +247,24 @@ pub fn extract(g: &mut Graph, files: &[&SourceFile], conv: &GoOperations, thread
 
     // Uses inside function bodies: `pkg.OpX` from other packages, `OpX` within the package.
     for gf in &gofiles {
-        let mut specs = Vec::new();
-        let mut bodies = Vec::new();
-        for decl in kids(gf.tree.root_node()) {
-            match decl.kind() {
-                "import_declaration" => all_of(decl, "import_spec", &mut specs),
-                "function_declaration" | "method_declaration" => bodies.push(decl),
-                _ => {}
-            }
-        }
         let mut imports: HashMap<&str, Vec<Package>> = HashMap::new();
-        for spec in specs {
-            let Some(path) = spec.child_by_field_name("path") else {
-                continue;
-            };
-            let path = gf.f.text[path.byte_range()].trim_matches(['"', '`']);
-            let alias = spec
-                .child_by_field_name("name")
-                .map(|n| &gf.f.text[n.byte_range()]);
-            for &package in packages.get(path).into_iter().flatten() {
+        for (alias, path) in &gf.parsed.imports {
+            for &package in packages.get(path.as_str()).into_iter().flatten() {
                 imports
-                    .entry(alias.unwrap_or(package.name))
+                    .entry(alias.as_deref().unwrap_or(package.name))
                     .or_default()
                     .push(package);
             }
         }
         let mut seen = std::collections::BTreeSet::new();
-        for b in bodies {
-            let fname = b
-                .child_by_field_name("name")
-                .map(|n| gf.f.text[n.byte_range()].to_string())
-                .unwrap_or_default();
-            let Some(body) = b.child_by_field_name("body") else {
-                continue;
-            };
-            let mut refs = Vec::new();
-            super::all_of(body, &["selector_expression", "identifier"], &mut refs);
+        for (fname, refs) in &gf.parsed.functions {
             for r in refs {
-                let op = if r.kind() == "selector_expression" {
-                    let (Some(o), Some(f)) = (
-                        r.child_by_field_name("operand"),
-                        r.child_by_field_name("field"),
-                    ) else {
-                        continue;
-                    };
-                    let qualifier = &gf.f.text[o.byte_range()];
+                let line = r.line;
+                let op = if let Some(qualifier) = r.qualifier.as_deref() {
                     let Some(packages) = imports.get(qualifier) else {
                         continue;
                     };
-                    let field = &gf.f.text[f.byte_range()];
+                    let field = r.name.as_str();
                     // An alias can identify an operation across build variants
                     // in one directory, but cannot select between module roots.
                     let mut matches = packages.iter().filter_map(|&p| vars.get(&(p, field)));
@@ -365,7 +282,7 @@ pub fn extract(g: &mut Graph, files: &[&SourceFile], conv: &GoOperations, thread
                     if let Some(reason) = ambiguity {
                         g.unresolved(
                             "go.operation-use",
-                            cite(gf.f, r),
+                            cite(gf.f, line, line),
                             reason.into(),
                             format!("{qualifier}.{field}"),
                         );
@@ -373,7 +290,7 @@ pub fn extract(g: &mut Graph, files: &[&SourceFile], conv: &GoOperations, thread
                     }
                     op
                 } else {
-                    let name = &gf.f.text[r.byte_range()];
+                    let name = r.name.as_str();
                     if imports.contains_key(name) {
                         continue;
                     }
@@ -382,36 +299,16 @@ pub fn extract(g: &mut Graph, files: &[&SourceFile], conv: &GoOperations, thread
                     };
                     op
                 };
-                let line = r.start_position().row + 1;
                 if !seen.insert((line, op)) {
                     continue;
                 }
-                let src = g.node(Node {
-                    kind: "module".into(),
-                    key: format!("module:{}", gf.f.path),
-                    service: module_of(&gf.f.path),
-                    method: None,
-                    path: None,
-                    name: None,
-                    blob: None,
-                    cite: Cite {
-                        file: gf.f.path.clone(),
-                        start: 1,
-                        end: super::line_count(&gf.f.text),
-                    },
-                    rule: "module".into(),
-                    detail: String::new(),
-                });
+                let src = g.module(&gf.f.path, &gf.f.text, module_of(&gf.f.path));
                 g.edge(
                     "uses",
                     src,
                     op,
                     "go.operation-use",
-                    Cite {
-                        file: gf.f.path.clone(),
-                        start: line,
-                        end: line,
-                    },
+                    cite(gf.f, line, line),
                     format!("in {fname}"),
                 );
             }
@@ -422,42 +319,19 @@ pub fn extract(g: &mut Graph, files: &[&SourceFile], conv: &GoOperations, thread
     if !conv.command_maps {
         return;
     }
-    for (fi, gf) in gofiles.iter().enumerate() {
+    for gf in &gofiles {
         let scope = &scopes[&gf.package];
-        let mut lits = Vec::new();
-        all_of(gf.tree.root_node(), "composite_literal", &mut lits);
-        for c in lits {
-            let Some(ty) = c.child_by_field_name("type") else {
-                continue;
-            };
-            if gf.f.text[ty.byte_range()]
-                .split_whitespace()
-                .collect::<String>()
-                != "map[string]string"
-            {
-                continue;
-            }
-            let Some(body) = c.child_by_field_name("body") else {
-                continue;
-            };
-            let pairs: Vec<(String, String, TsNode)> = kids(body)
-                .into_iter()
-                .filter(|e| e.kind() == "keyed_element")
-                .filter_map(|e| {
-                    let (k, v) = keyed(e)?;
-                    Some((
-                        eval(&gofiles, scope, fi, k, 0)?,
-                        eval(&gofiles, scope, fi, v, 0)?,
-                        e,
-                    ))
-                })
+        for map in &gf.parsed.maps {
+            let pairs: Vec<_> = map
+                .iter()
+                .filter_map(|e| Some((e.key.eval(scope, 0)?, e.value.eval(scope, 0)?, e)))
                 .collect();
             let known = pairs.iter().filter(|(k, _, _)| ops.contains_key(k)).count();
             if pairs.len() < 3 || known * 5 < pairs.len() * 4 {
                 continue;
             }
             for (k, v, e) in pairs {
-                let ec = cite(gf.f, e);
+                let ec = cite(gf.f, e.start, e.end);
                 let op = match ops.get(&k).map(Vec::as_slice) {
                     Some([op]) => *op,
                     found => {

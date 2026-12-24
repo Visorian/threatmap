@@ -104,7 +104,7 @@ Threatmap uses the target branch's policy to judge both revisions. One scan retu
 
 A pass covers the files and call patterns the scanner understands. Check [input coverage](docs/interface-graph.md#input-coverage) and run the tests for runtime controls. For a job that blocks only new findings, use [`diff --fail-on-new`](docs/ci.md#pull-request-checks-and-interface-diff).
 
-When upgrading to graph rules v16, rebuild saved snapshots and [republish portable graphs](docs/ci.md#upgrading-across-format-changes).
+When upgrading to graph rules v17, rebuild saved snapshots and [republish portable graphs](docs/ci.md#upgrading-across-format-changes).
 
 ## Can a ticket be used twice?
 

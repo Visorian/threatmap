@@ -88,11 +88,15 @@ An archive or a directory does not record the commits of submodules. Write both 
 
 ### Input coverage
 
-Rebuild snapshots and republish portable graphs for graph rules v16. The graph header and each entry in `flows --json`'s `repos` include `coverage`. The diff JSON includes repository lists for both revisions under `coverage.base` and `coverage.head`.
+Rebuild snapshots and republish portable graphs for graph rules v17. The graph header and each entry in `flows --json`'s `repos` include `coverage`. The diff JSON includes repository lists for both revisions under `coverage.base` and `coverage.head`.
 
 - `tracked` counts regular Git blobs. Symlinks and submodules are outside that count.
 - `selected` counts paths chosen by the graph rules. `read` counts the selected files whose contents were read.
 - `skipped` maps incomplete inputs to reasons. A partially parsed file can appear here even if it was read. Large contracts and middleware retain their Git identity.
+
+For repositories with `[go.operations]`, Threatmap reads Go 1.26 expressions passed to `new` and Go 1.27 generic methods. It links references to package variables. Function-local variables do not enter the package scope.
+
+A Go file that fails to parse appears in `skipped` and contributes no operations, uses or commands. The parser can reject valid Go, including deeply nested types and blocks or an `if` and `else` on one line with the enclosing closing brace.
 
 The counters describe input handling. They cannot establish that the rules model every runtime call. Review the conventions, unresolved sites and paths outside the supported languages before relying on a check. [Strict impact](impact.md#gate-a-pull-request) uses these counters in CI.
 

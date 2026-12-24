@@ -1543,3 +1543,105 @@ fn nested_rust_references_fit_the_parser_stack() {
     assert_eq!(graph[0]["coverage"]["read"], 1);
     assert!(syntax::skipped(&graph).is_empty());
 }
+
+#[test]
+fn go_new_expressions_and_generic_methods_keep_operations_and_citations() {
+    let tmp = TempDir::new("go-modern");
+    let repo = tmp.path("shop");
+    checks::init(
+        &repo,
+        r#"[go.operations]
+type = "Op"
+name = "Name"
+method = "Method"
+path = "Path"
+"#,
+    );
+    write(
+        &repo,
+        "ops.go",
+        r#"package shop
+type Op struct { Name, Method, Path string }
+const prefix = "/café"
+var write = new(Op{
+    Name: "Write", Method: "POST", Path: prefix + "/orders",
+})
+"#,
+    );
+    write(
+        &repo,
+        "service.go",
+        "\u{feff}package shop
+type Service[T any] struct{ ID T }
+func (s Service[T]) Invoke[U any](x U) *Op {
+    // write
+    println(\"write\")
+    return write
+}
+",
+    );
+    write(&repo, "broken.go", "package shop\nfunc broken(");
+    commit_all(&repo, "Go generic method and initialized pointer");
+    let g = syntax::graph(&repo);
+    assert_eq!(syntax::skipped(&g), ["broken.go"]);
+    let op = g.iter().find(|n| n["rule"] == "go.operation").unwrap();
+    assert_eq!(op["method"], "POST");
+    assert_eq!(op["path"], "/café/orders");
+    assert_eq!(op["lines"], serde_json::json!([4, 6]));
+    assert_eq!(
+        conventions::edges(&g, "go.operation-use"),
+        ["module:service.go -> operation:go::Write at service.go:[6,6]"]
+    );
+    assert_eq!(&g[1..], conventions::graph(&repo, &["--threads", "1"]));
+}
+
+#[test]
+fn go_operation_scopes_include_nested_literals_and_conversions() {
+    let tmp = TempDir::new("go-scopes");
+    let repo = tmp.path("shop");
+    checks::init(
+        &repo,
+        r#"[go.operations]
+type = "Op"
+name = "Name"
+method = "Method"
+path = "Path"
+scopes = "Scopes"
+"#,
+    );
+    write(
+        &repo,
+        "ops.go",
+        r#"package shop
+type Scope string
+type Grants []Scope
+func (g Grants) Add(s Scope) Grants { return append(g, s) }
+type Op struct { Name, Method, Path string; Scopes any }
+const read = "view"
+var defaults = map[string]Scope{"basic": read}
+var List = Op{Name: "List", Method: "GET", Path: "/", Scopes: append(Grants{Scope(read)}, "list")}
+var Edit = Op{Name: "Edit", Method: "POST", Path: "/", Scopes: []map[string]bool{{"write": true}}}
+var Send = Op{Name: "Send", Method: "PUT", Path: "/", Scopes: &Grants{"send"}}
+var Sync = Op{Name: "Sync", Method: "PATCH", Path: "/", Scopes: Grants{"sync"}.Add("push")}
+var Audit = Op{Name: "Audit", Method: "GET", Path: "/", Scopes: []string{"log:" + string(read), string(defaults["basic"])}}
+"#,
+    );
+    commit_all(&repo, "Go operation scopes");
+    let g = Lines::of(&repo);
+    for (name, scopes) in [
+        ("List", "view list"),
+        ("Edit", "write"),
+        ("Send", "send"),
+        ("Sync", "sync push"),
+        ("Audit", "log: view basic"),
+    ] {
+        let op = g.node(&format!("operation:go::{name}"));
+        assert!(
+            op["detail"]
+                .as_str()
+                .unwrap()
+                .contains(&format!("scopes {scopes};")),
+            "{op}"
+        );
+    }
+}
