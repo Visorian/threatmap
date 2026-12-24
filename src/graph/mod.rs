@@ -24,11 +24,10 @@ use router::{Piece, Router};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::OnceLock;
-use tree_sitter::{Language, Parser, Tree};
 
 /// Rules and what they extract; recorded in the snapshot with the graph, beside the conventions
 /// they were given.
-pub const DESCRIPTION: &str = "interface graph v16 (Rust Axum and Python FastAPI routes and configured clients, type-only re-exports of whole modules, tuple labels, tagged templates with type arguments and raw escapes, input coverage, requested route identity, Dapr options and imported URLs and headers, gateway matches and filters, resolved scopes, Go package scopes; Nitro calls matched as h3/radix3 routes; repository conventions \
+pub const DESCRIPTION: &str = "interface graph v17 (Go generic methods and initialized pointers, Rust Axum and Python FastAPI routes and configured clients, type-only re-exports of whole modules, tuple labels, tagged templates with type arguments and raw escapes, input coverage, requested route identity, Dapr options and imported URLs and headers, gateway matches and filters, resolved scopes, Go package scopes; Nitro calls matched as h3/radix3 routes; repository conventions \
 from .threatmap.toml; unresolved sites with their enclosing function and candidate routes, an \
 invocation whose app id is not a literal with those its path reaches in any service): route.axum, route.fastapi, route.nitro, route.reexport, invoke.client, invoke.dapr-header, invoke.dapr-url, \
 invoke.wrapper (up to three hops), http.client, operation.define, operation.route, acl.callers, keys.trust, \
@@ -71,9 +70,8 @@ pub struct SourceFile {
     invalid_utf8: bool,
     /// False for contracts and middleware tracked by Git object ID alone.
     pub read: bool,
-    /// A syntax tree depends on the file's contents and extension alone. Keep Go
-    /// trees and the TypeScript trees reused by graph rules with unchanged files.
-    tree: OnceLock<Tree>,
+    /// Reuse convention-independent parse results across revisions.
+    go: OnceLock<Option<Box<go::Parsed>>>,
     syntax: OnceLock<syntax::Tree>,
 }
 
@@ -89,39 +87,10 @@ impl SourceFile {
             text,
             invalid_utf8,
             read,
-            tree: OnceLock::new(),
+            go: OnceLock::new(),
             syntax: OnceLock::new(),
         }
     }
-}
-
-/// A parser for `lang`.
-fn parser(lang: &Language) -> Parser {
-    let mut parser = Parser::new();
-    parser
-        .set_language(lang)
-        .expect("the pinned grammars match the tree-sitter ABI");
-    parser
-}
-
-/// The syntax tree of `text`. The parser gives up only when cancelled or out of time, and no
-/// caller sets either.
-fn parse_with(parser: &mut Parser, text: &str) -> Tree {
-    parser
-        .parse(text, None)
-        .expect("a parser without a timeout or cancellation flag finishes")
-}
-
-/// The syntax trees of `files` in the language `lang`, in their order: those parsed before
-/// as they are, the others parsed on up to `threads` threads and kept with their files.
-fn parse<'a>(files: &[&'a SourceFile], lang: &Language, threads: usize) -> Vec<&'a Tree> {
-    par_map(
-        files,
-        threads,
-        |f| f.text.len(),
-        || parser(lang),
-        |parser, _, &f| f.tree.get_or_init(|| parse_with(parser, &f.text)),
-    )
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -700,34 +669,6 @@ pub fn is_document(path: &str) -> bool {
 /// Lines in a text, at least 1.
 pub fn line_count(text: &str) -> usize {
     text.lines().count().max(1)
-}
-
-/// Every node below `n` (inclusive) of one of the kinds `kinds`, in preorder through named
-/// children: one cursor walks the tree, so no node allocates.
-fn all_of<'t>(n: tree_sitter::Node<'t>, kinds: &[&str], out: &mut Vec<tree_sitter::Node<'t>>) {
-    let mut c = n.walk();
-    let mut depth = 0usize;
-    loop {
-        let x = c.node();
-        let named = depth == 0 || x.is_named();
-        if named && kinds.contains(&x.kind()) {
-            out.push(x);
-        }
-        if named && c.goto_first_child() {
-            depth += 1;
-            continue;
-        }
-        loop {
-            if depth == 0 {
-                return;
-            }
-            if c.goto_next_sibling() {
-                break;
-            }
-            c.goto_parent();
-            depth -= 1;
-        }
-    }
 }
 
 /// `f` applied to each of `items` on up to `threads` threads, in the items' order. Each thread

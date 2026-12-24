@@ -1543,3 +1543,54 @@ fn nested_rust_references_fit_the_parser_stack() {
     assert_eq!(graph[0]["coverage"]["read"], 1);
     assert!(syntax::skipped(&graph).is_empty());
 }
+
+#[test]
+fn go_new_expressions_and_generic_methods_keep_operations_and_citations() {
+    let tmp = TempDir::new("go-modern");
+    let repo = tmp.path("shop");
+    checks::init(
+        &repo,
+        r#"[go.operations]
+type = "Op"
+name = "Name"
+method = "Method"
+path = "Path"
+"#,
+    );
+    write(
+        &repo,
+        "ops.go",
+        r#"package shop
+type Op struct { Name, Method, Path string }
+const prefix = "/café"
+var write = new(Op{
+    Name: "Write", Method: "POST", Path: prefix + "/orders",
+})
+"#,
+    );
+    write(
+        &repo,
+        "service.go",
+        r#"package shop
+type Service[T any] struct{ ID T }
+func (s Service[T]) Invoke[U any](x U) *Op {
+    // write
+    println("write")
+    return write
+}
+"#,
+    );
+    write(&repo, "broken.go", "package shop\nfunc broken(");
+    commit_all(&repo, "Go generic method and initialized pointer");
+    let g = syntax::graph(&repo);
+    assert_eq!(syntax::skipped(&g), ["broken.go"]);
+    let op = g.iter().find(|n| n["rule"] == "go.operation").unwrap();
+    assert_eq!(op["method"], "POST");
+    assert_eq!(op["path"], "/café/orders");
+    assert_eq!(op["lines"], serde_json::json!([4, 6]));
+    assert_eq!(
+        conventions::edges(&g, "go.operation-use"),
+        ["module:service.go -> operation:go::Write at service.go:[6,6]"]
+    );
+    assert_eq!(&g[1..], conventions::graph(&repo, &["--threads", "1"]));
+}
