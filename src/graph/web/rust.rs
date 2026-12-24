@@ -149,6 +149,12 @@ impl<'ast> Visit<'ast> for Scan<'_> {
         }
     }
 
+    fn visit_impl_item_fn(&mut self, item: &'ast syn::ImplItemFn) {
+        if !test(&item.attrs) {
+            self.visit_block(&item.block);
+        }
+    }
+
     fn visit_item_fn(&mut self, item: &'ast syn::ItemFn) {
         if !test(&item.attrs) {
             let outer = self

@@ -2003,6 +2003,17 @@ fn partial_web_routes_cannot_clear_a_forbidden_service_call() {
         "services/catalog/routes/b.get.ts",
         "export default () => callService(choose(), '/v1/entries')",
     );
+    // A wrapper may choose between two unmapped paths, or one mapped and one unmapped.
+    for (route, other) in [("c", "/v1/other"), ("d", "/health")] {
+        write(
+            &repo,
+            &format!("services/catalog/routes/{route}.get.ts"),
+            &format!(
+                "const send = (body?: unknown) => callService('ledger', body === undefined ? '/v1/entries' : '{other}')
+export default defineEventHandler(event => send(getQuery(event).body))"
+            ),
+        );
+    }
     write(
         &repo,
         "ledger/pyproject.toml",
@@ -2040,5 +2051,10 @@ to = ["service:ledger"]
         .map(|item| item["status"].as_str().unwrap())
         .collect();
     statuses.sort_unstable();
-    assert_eq!(statuses, ["unproven", "violation"], "{r}");
+    assert_eq!(
+        statuses,
+        ["unproven", "violation", "violation", "violation"],
+        "{r}"
+    );
+    assert_eq!(r["unresolved"]["count"], 4, "{r}");
 }

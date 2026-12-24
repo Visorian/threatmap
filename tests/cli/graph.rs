@@ -1398,6 +1398,10 @@ mod routes {
 }
 #[cfg(test)]
 impl Sample { fn check() { send_request("ledger", "/fake"); } }
+impl Client {
+    #[cfg(test)]
+    fn check() { send_request("ledger", "/fake"); }
+}
 #[cfg(test)]
 mod tests { fn check() { send_request("ledger", "/fake"); } }
 "#,

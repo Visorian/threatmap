@@ -2717,8 +2717,10 @@ impl<'m> Ctx<'m> {
     /// The routes of the called service some value of the call's path reaches; `None` when the
     /// service's routes are not known or there are too many paths to try.
     fn reach(&self, c: &Call) -> Option<BTreeSet<usize>> {
-        let r = self.routers.get(&c.service)?.reach(&c.method, &c.pieces);
-        r.complete.then_some(r.handlers)
+        let router = self.routers.get(&c.service)?;
+        let r = router.reach(&c.method, &c.pieces);
+        // An unmatched alternative may still reach a mounted or dynamic route.
+        (r.complete && (!r.handlers.is_empty() || router.exhaustive())).then_some(r.handlers)
     }
 
     /// The calls of the function `up` whose parameters a call depends on.
