@@ -46,7 +46,7 @@ Threatmap uses the nearest `Cargo.toml` for Rust and `pyproject.toml` for Python
 
 ### What the graph can resolve
 
-- Axum routes must appear in a chain starting at `axum::Router::new()` or an imported `Router::new()`. Threatmap reads chained methods such as `get(read).post(write)` and links bare handlers defined in the same module. It skips `#[test]` functions and `#[cfg(test)]` modules.
+- Axum routes must appear in a chain starting at `axum::Router::new()` or an imported `Router::new()`. Threatmap reads chained methods such as `get(read).post(write)` and links bare handlers defined in the same module. It skips `#[test]` functions and `#[cfg(test)]` functions, modules and impl blocks.
 - FastAPI decorators must use a module-level app or router constructed in the same file with `FastAPI()` or `APIRouter()`. Threatmap reads literal router prefixes and positional or `path=` arguments.
 - Both presets recognize GET, POST, PUT, PATCH, DELETE, HEAD and OPTIONS. A parameter such as `{id}` fills one segment. When several routes match, Threatmap lists the candidates and leaves the call unresolved.
 - Configured clients work independently of the route presets. Use a bare Rust function or the Python function name as written, with literal positional service and path arguments. The method defaults to GET. Pass a Rust struct literal or Python dictionary with a string `method` to override it. Dynamic arguments remain unresolved. Calls outside a recognized handler belong to the source file.

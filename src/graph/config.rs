@@ -257,9 +257,19 @@ fn ident(c: char) -> bool {
     c.is_ascii_alphanumeric() || c == '_' || c == '$'
 }
 
+pub(super) fn service_id(
+    files: &BTreeMap<&str, &SourceFile>,
+    dir: &str,
+    conv: &Conventions,
+) -> Option<String> {
+    let id = conv.services.id.as_ref()?;
+    let file = files.get(join(dir, &id.file).as_str())?;
+    id_in(&file.text, &id.key)
+}
+
 /// The service id a package's id file names: the first string literal after `key` on its line,
 /// for the first occurrence of `key` as a whole identifier whose line carries one.
-pub(super) fn id_in(text: &str, key: &str) -> Option<String> {
+fn id_in(text: &str, key: &str) -> Option<String> {
     text.match_indices(key).find_map(|(at, _)| {
         let rest = &text[at + key.len()..];
         if text[..at].chars().next_back().is_some_and(ident) || rest.starts_with(ident) {
@@ -365,11 +375,7 @@ pub fn packages(
         let mut route_roots = Vec::new();
         if server {
             let base = dir.rsplit('/').next().unwrap_or(&dir).to_string();
-            let from_env = conv.services.id.as_ref().and_then(|k| {
-                files
-                    .get(join(&dir, &k.file).as_str())
-                    .and_then(|f| id_in(&f.text, &k.key))
-            });
+            let from_env = service_id(files, &dir, conv);
             let alias = || {
                 let mut ext = app_ids
                     .iter()

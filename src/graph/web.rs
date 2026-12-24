@@ -8,11 +8,51 @@ use std::collections::BTreeMap;
 mod python;
 mod rust;
 
+struct Language {
+    extension: &'static str,
+    manifest: &'static str,
+    section: &'static str,
+    preset: Preset,
+    rule: &'static str,
+    syntax_error: &'static str,
+    stack_per_byte: usize,
+    parse: fn(&SourceFile, &Conventions) -> Option<Parsed>,
+}
+
+const LANGUAGES: [Language; 2] = [
+    Language {
+        extension: ".rs",
+        manifest: "Cargo.toml",
+        section: "package",
+        preset: Preset::Axum,
+        rule: "route.axum",
+        syntax_error: skip::RUST_SYNTAX,
+        // Syn recurses once per byte for nested reference types. Measured each
+        // level at about 38 KiB in debug builds and 3.5 KiB in release builds.
+        stack_per_byte: if cfg!(debug_assertions) { 65536 } else { 8192 },
+        parse: rust::parse,
+    },
+    Language {
+        extension: ".py",
+        manifest: "pyproject.toml",
+        section: "project",
+        preset: Preset::Fastapi,
+        rule: "route.fastapi",
+        syntax_error: skip::PYTHON_SYNTAX,
+        stack_per_byte: super::syntax::STACK_PER_BYTE,
+        parse: python::parse,
+    },
+];
+
+fn language(name: &str, conv: &Conventions) -> Option<&'static Language> {
+    LANGUAGES.iter().find(|lang| {
+        (name.ends_with(lang.extension) || name == lang.manifest)
+            && (conv.enabled(lang.preset) || !conv.clients.is_empty())
+    })
+}
+
 pub(super) fn wanted(name: &str, conv: &Conventions) -> bool {
-    ((name.ends_with(".rs") || name == "Cargo.toml")
-        && (conv.enabled(Preset::Axum) || !conv.clients.is_empty()))
-        || ((name.ends_with(".py") || name == "pyproject.toml")
-            && (conv.enabled(Preset::Fastapi) || !conv.clients.is_empty()))
+    language(name, conv).is_some()
 }
 
 /// Python can redeclare a function after registering it. Rust binds the handler by name.
@@ -52,23 +92,16 @@ struct Parsed {
 /// Use the nearest manifest of the source language. A mixed package can have
 /// separate Cargo, Python and JavaScript service identities.
 fn service(
-    f: &SourceFile,
+    path: &str,
+    manifest: &str,
     files: &BTreeMap<&str, &SourceFile>,
     names: &BTreeMap<&str, Option<String>>,
     conv: &Conventions,
 ) -> Option<String> {
-    let manifest = if f.path.ends_with(".rs") {
-        "Cargo.toml"
-    } else {
-        "pyproject.toml"
-    };
-    let mut dir = config::dir_of(&f.path);
+    let mut dir = config::dir_of(path);
     loop {
         if let Some(name) = names.get(config::join(dir, manifest).as_str()) {
-            let configured = conv.services.id.as_ref().and_then(|id| {
-                let file = files.get(config::join(dir, &id.file).as_str())?;
-                config::id_in(&file.text, &id.key)
-            });
+            let configured = config::service_id(files, dir, conv);
             return configured.or_else(|| name.clone()).or_else(|| {
                 if dir.is_empty() {
                     conv.name.clone()
@@ -122,17 +155,16 @@ pub(super) fn routes<'a>(
     let mut sources = Vec::new();
     for (&path, &f) in files {
         let name = path.rsplit('/').next().unwrap_or(path);
-        if !wanted(name, conv) || super::is_test(path) || f.invalid_utf8 {
+        let Some(lang) = language(name, conv) else {
+            continue;
+        };
+        if super::is_test(path) || f.invalid_utf8 {
             continue;
         }
-        let section = match name {
-            "Cargo.toml" => "package",
-            "pyproject.toml" => "project",
-            _ => {
-                sources.push(f);
-                continue;
-            }
-        };
+        if name != lang.manifest {
+            sources.push((f, lang));
+            continue;
+        }
         let doc = toml::from_str::<toml::Value>(&f.text);
         if doc.is_err() {
             g.coverage
@@ -141,42 +173,32 @@ pub(super) fn routes<'a>(
         }
         let name = doc
             .ok()
-            .and_then(|d| Some(d.get(section)?.get("name")?.as_str()?.to_owned()));
+            .and_then(|d| Some(d.get(lang.section)?.get("name")?.as_str()?.to_owned()));
         names.insert(path, name);
     }
     let parsed = super::par_map(
         &sources,
         threads,
-        |f| f.text.len(),
+        |(f, _)| f.text.len(),
         || (),
-        |_, _, f| {
-            let rust = f.path.ends_with(".rs");
-            let (rule, error) = if rust {
-                ("route.axum", skip::RUST_SYNTAX)
-            } else {
-                ("route.fastapi", skip::PYTHON_SYNTAX)
-            };
-            let parsed = super::syntax::with_parse_stack(&f.text, || {
-                if rust {
-                    rust::parse(f, conv)
-                } else {
-                    python::parse(f, conv)
-                }
-            })
-            .flatten();
-            (parsed, rule, error)
+        |_, _, &(f, lang)| {
+            super::syntax::with_parse_stack(&f.text, lang.stack_per_byte, || (lang.parse)(f, conv))
+                .flatten()
         },
     );
     let mut modules = Vec::new();
-    for (file, (parsed, rule, error)) in sources.into_iter().zip(parsed) {
+    for ((file, lang), parsed) in sources.into_iter().zip(parsed) {
         let Some(parsed) = parsed else {
-            g.coverage.skipped.insert(file.path.clone(), error.into());
+            g.coverage
+                .skipped
+                .insert(file.path.clone(), lang.syntax_error.into());
             continue;
         };
         if parsed.routes.is_empty() && parsed.calls.is_empty() {
             continue;
         }
-        let service = service(file, files, &names, conv);
+        let service = service(&file.path, lang.manifest, files, &names, conv);
+        let rule = lang.rule;
         let mut handlers: BTreeMap<Handler, Vec<usize>> = BTreeMap::new();
         for route in parsed.routes {
             let Some(path) = route.path.as_deref().and_then(template) else {

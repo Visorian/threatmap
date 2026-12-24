@@ -1386,13 +1386,18 @@ options = 2
         "store/src/main.rs",
         r#"use axum::{routing::get, Router};
 unsafe extern "C" { safe fn abs(x: i32) -> i32; }
-fn routes() -> Router {
-    Router::new().route("/items/{id}", get(item).post(update))
+mod routes {
+    use super::*;
+    fn routes() -> Router {
+        Router::new().route("/items/{id}", get(item).post(update))
+    }
+    async fn item() {
+        send_request("ledger", "/entries", Options { method: "POST" }).await;
+    }
+    async fn update() {}
 }
-async fn item() {
-    send_request("ledger", "/entries", Options { method: "POST" }).await;
-}
-async fn update() {}
+#[cfg(test)]
+impl Sample { fn check() { send_request("ledger", "/fake"); } }
 #[cfg(test)]
 mod tests { fn check() { send_request("ledger", "/fake"); } }
 "#,
@@ -1406,7 +1411,7 @@ mod tests { fn check() { send_request("ledger", "/fake"); } }
         &repo,
         "accounts/api.py",
         r#"from fastapi import FastAPI
-app = FastAPI()
+app: FastAPI = FastAPI()
 type Rows[T = int] = list[T]
 @app.post("/entries")
 async def create():
@@ -1444,7 +1449,7 @@ reach = "direct"
     let create = route("ledger", "POST", "/entries");
     assert_ne!(item, route("catalog", "POST", "/items/{}"));
     for (file, line, src, dst) in [
-        ("store/src/main.rs", 7, item, create),
+        ("store/src/main.rs", 9, item, create),
         ("accounts/api.py", 6, create, item),
     ] {
         let edges = g.edges("invoke.client", file);
@@ -1517,4 +1522,20 @@ def hidden(): pass
             .len(),
         3
     );
+}
+
+#[test]
+fn nested_rust_references_fit_the_parser_stack() {
+    let tmp = TempDir::new("web-nested");
+    let repo = tmp.path("shop");
+    checks::init(&repo, "");
+    write(
+        &repo,
+        "src/main.rs",
+        &format!("fn read(v: {}u8) {{}}", "&".repeat(1024)),
+    );
+    commit_all(&repo, "nested references");
+    let graph = syntax::graph(&repo);
+    assert_eq!(graph[0]["coverage"]["read"], 1);
+    assert!(syntax::skipped(&graph).is_empty());
 }

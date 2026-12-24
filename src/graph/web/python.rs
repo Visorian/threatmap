@@ -47,6 +47,14 @@ fn handler(f: &StmtFunctionDef) -> Handler {
     }
 }
 
+fn assignment(stmt: &Stmt) -> Option<(&[Expr], &Expr)> {
+    match stmt {
+        Stmt::Assign(a) => Some((&a.targets, &a.value)),
+        Stmt::AnnAssign(a) => Some((std::slice::from_ref(&a.target), a.value.as_deref()?)),
+        _ => None,
+    }
+}
+
 impl Scan<'_> {
     fn cite(&self, range: TextRange) -> Cite {
         let line = |pos| self.newlines.partition_point(|&i| i < pos) + 1;
@@ -85,13 +93,13 @@ impl Scan<'_> {
                         }
                     }
                 }
-                Stmt::Assign(assign) => {
-                    for target in &assign.targets {
+                _ if let Some((targets, value)) = assignment(stmt) => {
+                    for target in targets {
                         let Some(name) = target.as_name_expr() else {
                             continue;
                         };
                         routers.remove(name.id.as_str());
-                        if let Some(call) = assign.value.as_call_expr()
+                        if let Some(call) = value.as_call_expr()
                             && constructors.contains(&self.file.text[call.func.range()])
                         {
                             let args = &call.arguments;

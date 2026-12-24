@@ -76,7 +76,8 @@ impl Scan<'_> {
         let outer = self.router;
         self.router = items.iter().any(|item| {
             matches!(item, Item::Use(u) if !test(&u.attrs)
-                && matches!(&u.tree, UseTree::Path(p) if p.ident == "axum" && imports_router(&p.tree)))
+                && matches!(&u.tree, UseTree::Path(p)
+                    if (p.ident == "axum" || (outer && p.ident == "super")) && imports_router(&p.tree)))
         });
         for item in items {
             self.visit_item(item);
@@ -139,6 +140,12 @@ impl<'ast> Visit<'ast> for Scan<'_> {
             self.module.push_str(&format!("{}::", item.ident));
             self.items(items);
             self.module.truncate(len);
+        }
+    }
+
+    fn visit_item_impl(&mut self, item: &'ast syn::ItemImpl) {
+        if !test(&item.attrs) {
+            visit::visit_item_impl(self, item);
         }
     }
 

@@ -18,7 +18,7 @@ use std::ops::Range;
 /// The stack a parse may need for each byte of its text: Oxc recurses at every level of nesting,
 /// and a level can be one byte. The deepest forms, unclosed brackets, were measured at 1120 bytes
 /// in a release build and 4992 in a debug build.
-const STACK_PER_BYTE: usize = if cfg!(debug_assertions) { 8192 } else { 2048 };
+pub(super) const STACK_PER_BYTE: usize = if cfg!(debug_assertions) { 8192 } else { 2048 };
 /// The stack a parse needs whatever its text.
 const STACK: usize = 1 << 20;
 
@@ -197,7 +197,7 @@ impl<'t> Node<'t> {
 /// out of stack would end the process, and no error could be reported. A text of several
 /// megabytes the system has no such stack for counts as broken.
 pub fn parse(src: &str, jsx: bool) -> Tree {
-    with_parse_stack(src, || lowered(src, jsx)).unwrap_or_else(|| Tree {
+    with_parse_stack(src, STACK_PER_BYTE, || lowered(src, jsx)).unwrap_or_else(|| Tree {
         broken: true,
         ..lowered("", jsx)
     })
@@ -205,10 +205,14 @@ pub fn parse(src: &str, jsx: bool) -> Tree {
 
 /// Parse and visit recursive syntax trees on a stack sized for the input.
 /// Return no result if the system cannot allocate the thread.
-pub(super) fn with_parse_stack<T: Send>(src: &str, parse: impl FnOnce() -> T + Send) -> Option<T> {
+pub(super) fn with_parse_stack<T: Send>(
+    src: &str,
+    stack_per_byte: usize,
+    parse: impl FnOnce() -> T + Send,
+) -> Option<T> {
     std::thread::scope(|s| {
         let parsing = std::thread::Builder::new()
-            .stack_size(STACK + src.len() * STACK_PER_BYTE)
+            .stack_size(src.len().checked_mul(stack_per_byte)?.checked_add(STACK)?)
             .spawn_scoped(s, parse)
             .ok()?;
         Some(
