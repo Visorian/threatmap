@@ -15,6 +15,19 @@ pub use export::{Export, blob_id};
 pub const SYMLINK: u32 = 0o120_000;
 const SUBMODULE: u32 = 0o160_000;
 
+/// Test paths excluded from the interface graph and the default search corpus.
+pub fn is_test(path: &str) -> bool {
+    let name = path.rsplit('/').next().unwrap_or(path);
+    path.contains(".test.")
+        || path.contains(".spec.")
+        || name.ends_with("_test.go")
+        || (name.ends_with(".py") && (name.starts_with("test_") || name.ends_with("_test.py")))
+        || path.contains("__tests__")
+        || path
+            .split('/')
+            .any(|seg| matches!(seg, "test" | "tests" | "e2e" | "testdata"))
+}
+
 /// A path of a revision.
 #[derive(Clone)]
 pub struct File {

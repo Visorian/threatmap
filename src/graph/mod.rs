@@ -554,16 +554,9 @@ pub fn is_catch_all(path: &str) -> bool {
     parse_template(path).last() == Some(&Seg::Rest)
 }
 
-/// Whether a path is a test or fixture, as the corpus filter decides it.
+/// The graph also skips fixture directories outside test trees.
 pub fn is_test(path: &str) -> bool {
-    let name = path.rsplit('/').next().unwrap_or(path);
-    path.contains(".test.")
-        || path.contains(".spec.")
-        || name.ends_with("_test.go")
-        || path.contains("__tests__")
-        || path
-            .split('/')
-            .any(|seg| matches!(seg, "test" | "tests" | "e2e" | "testdata" | "fixtures"))
+    crate::files::is_test(path) || path.split('/').any(|seg| seg == "fixtures")
 }
 
 /// Whether the graph rules read this tracked path (besides seeing that it exists).
