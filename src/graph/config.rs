@@ -200,11 +200,11 @@ pub fn below<'a>(paths: &'a [String], prefix: &str) -> &'a [String] {
     &rest[..rest.partition_point(|p| p.starts_with(prefix))]
 }
 
-fn dir_of(path: &str) -> &str {
+pub(super) fn dir_of(path: &str) -> &str {
     path.rsplit_once('/').map_or("", |(d, _)| d)
 }
 
-fn join(dir: &str, rest: &str) -> String {
+pub(super) fn join(dir: &str, rest: &str) -> String {
     if dir.is_empty() {
         rest.to_string()
     } else {
@@ -259,7 +259,7 @@ fn ident(c: char) -> bool {
 
 /// The service id a package's id file names: the first string literal after `key` on its line,
 /// for the first occurrence of `key` as a whole identifier whose line carries one.
-fn id_in(text: &str, key: &str) -> Option<String> {
+pub(super) fn id_in(text: &str, key: &str) -> Option<String> {
     text.match_indices(key).find_map(|(at, _)| {
         let rest = &text[at + key.len()..];
         if text[..at].chars().next_back().is_some_and(ident) || rest.starts_with(ident) {

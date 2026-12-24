@@ -1,6 +1,56 @@
 # Extraction rules
 
-This document specifies how Threatmap extracts gateways, guards, egress calls, and module imports for the [interface graph](interface-graph.md).
+This document specifies how Threatmap extracts routes, service calls, gateways, guards, egress calls, and module imports for the [interface graph](interface-graph.md).
+
+## Rust and Python
+
+The `axum` and `fastapi` presets run by default. To trace a call from a Rust service to a Python service in the same repository, configure the client in `.threatmap.toml`.
+
+```toml
+[[clients]]
+function = "send_request"
+service = 0
+path = 1
+options = 2
+```
+
+In a Rust package named `catalog`, the following handler calls `ledger`.
+
+```rust
+use axum::{Router, routing::get};
+
+fn routes() -> Router {
+    Router::new().route("/items/{id}", get(item))
+}
+
+async fn item() {
+    send_request("ledger", "/entries", Options { method: "POST" }).await;
+}
+```
+
+In a Python project named `ledger`, the following decorator registers the destination.
+
+```python
+from fastapi import FastAPI
+
+app = FastAPI()
+
+@app.post("/entries")
+async def create_entry():
+    return {"ok": True}
+```
+
+Run `threatmap graph --repo .` on the committed files. Look for an `invoke.client` edge from `catalog GET /items/{}` to `ledger POST /entries`. The edge cites the call. Each route cites its registration.
+
+Threatmap uses the nearest `Cargo.toml` for Rust and `pyproject.toml` for Python. A configured `services.id` takes precedence over `package.name` or `project.name`. An unnamed package uses its directory name. At the repository root or without a manifest, set `name` in `.threatmap.toml` to identify a service that has no package name.
+
+### What the graph can resolve
+
+- Axum routes must appear in a chain starting at `axum::Router::new()` or an imported `Router::new()`. Threatmap reads chained methods such as `get(read).post(write)` and links bare handlers defined in the same module. It skips `#[test]` functions and `#[cfg(test)]` modules.
+- FastAPI decorators must use a module-level app or router constructed in the same file with `FastAPI()` or `APIRouter()`. Threatmap reads literal router prefixes and positional or `path=` arguments.
+- Both presets recognize GET, POST, PUT, PATCH, DELETE, HEAD and OPTIONS. A parameter such as `{id}` fills one segment. When several routes match, Threatmap lists the candidates and leaves the call unresolved.
+- Configured clients work independently of the route presets. Use a bare Rust function or the Python function name as written, with literal positional service and path arguments. The method defaults to GET. Pass a Rust struct literal or Python dictionary with a string `method` to override it. Dynamic arguments remain unresolved. Calls outside a recognized handler belong to the source file.
+- The graph reads route declarations. It does not expand Rust macros, follow handlers across files, model nested routers or apply mount prefixes from `include_router`. Check the declared paths before relying on them for boundary checks. The `callers:` evidence selector, guard and egress rules still cover JavaScript and TypeScript only.
 
 ## Gateways
 

@@ -27,8 +27,8 @@ use super::config::{Mapped, Package, Packages};
 use super::router::{Piece, Router, nitro_handlers};
 use super::syntax::{self, F, Node as TsNode, Tree};
 use super::{
-    Candidates, Cite, Graph, METHODS, Node, Seg, SourceFile, TsConfigs, is_test, line_count,
-    render, render_pieces,
+    Candidates, Cite, Graph, METHODS, Node, Seg, SourceFile, TsConfigs, candidates, is_test,
+    line_count, render, render_pieces,
 };
 use crate::conventions::{Conventions, Preset};
 use std::cell::{OnceCell, RefCell};
@@ -329,7 +329,7 @@ pub struct Ctx<'m> {
     /// Route nodes by service.
     routes: BTreeMap<String, Vec<usize>>,
     /// Each service's router over its route nodes.
-    routers: BTreeMap<String, Router<usize>>,
+    pub(super) routers: BTreeMap<String, Router<usize>>,
     /// The calls of each function by name read so far (see `callers_of`).
     callers: RefCell<HashMap<ParamRef, Rc<Vec<At<'m>>>>>,
     /// Invocation sites, read once (see `sites`).
@@ -1956,22 +1956,7 @@ impl<'m> Ctx<'m> {
     /// The `module` node of module `m`, in the service of its package if it has one.
     fn module_node(&self, g: &mut Graph, m: usize) -> usize {
         let path = &self.mods[m].path;
-        g.node(Node {
-            kind: "module".into(),
-            key: format!("module:{path}"),
-            service: self.packages.service_of(path),
-            method: None,
-            path: None,
-            name: None,
-            blob: None,
-            cite: Cite {
-                file: path.clone(),
-                start: 1,
-                end: line_count(self.mods[m].src),
-            },
-            rule: "module".into(),
-            detail: String::new(),
-        })
+        g.module(path, self.mods[m].src, self.packages.service_of(path))
     }
 
     /// The key of an operation declared in module `m`: operations are scoped by the service,
@@ -2970,42 +2955,16 @@ impl<'m> Ctx<'m> {
         } else {
             format!("{what} {detail}")
         };
-        let callee = Some(c.service.clone());
-        let Some(router) = self.routers.get(&c.service) else {
-            g.unresolved_call(
-                rule,
-                cite,
-                format!("no route files are known for app id {:?}", c.service),
-                detail,
-                caller,
-                callee,
-            );
-            return;
-        };
-        let found = router.reach(&c.method, &c.pieces);
-        let routes: Vec<usize> = found.handlers.into_iter().collect();
-        let why = match routes.as_slice() {
-            [_, _, ..] if !found.complete => format!("at least {}", candidates(g, &routes)),
-            _ if !found.complete => "too many concrete paths to try".into(),
-            [r] => {
+        match super::target(g, &self.routers, &c.service, &c.method, &c.pieces) {
+            Ok(dst) => {
                 let src = self.source_node(g, at);
-                return g.edge("calls", src, *r, rule, cite, detail);
+                g.edge("calls", src, dst, rule, cite, detail);
             }
-            [] => format!(
-                "no route of {} serves {} {}",
-                c.service,
-                c.method,
-                render_pieces(&c.pieces)
-            ),
-            many => candidates(g, many),
-        };
-        let keys = routes.iter().map(|&r| g.nodes[r].key.clone()).collect();
-        g.unresolved_call(rule, cite, why, detail, caller, callee)
-            .candidates = Some(Candidates {
-            routes: keys,
-            complete: found.complete,
-            request: None,
-        });
+            Err((why, candidates)) => {
+                g.unresolved_call(rule, cite, why, detail, caller, Some(c.service))
+                    .candidates = candidates;
+            }
+        }
     }
 
     /// Rule `http.client`: a function that builds its request URL as a configured base, an
@@ -4555,19 +4514,6 @@ fn template_key(op: &Node) -> String {
         "{} {}",
         op.method.as_deref().unwrap_or_default(),
         op.path.as_deref().unwrap_or_default()
-    )
-}
-
-/// Why a call several routes could serve gets no edge, naming them.
-fn candidates(g: &Graph, routes: &[usize]) -> String {
-    format!(
-        "{} routes could serve it: {}",
-        routes.len(),
-        routes
-            .iter()
-            .map(|&r| g.nodes[r].cite.file.as_str())
-            .collect::<Vec<_>>()
-            .join(", ")
     )
 }
 

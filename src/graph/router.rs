@@ -292,6 +292,8 @@ pub enum Served<T> {
 
 /// An h3 router over radix3.
 pub struct Router<T> {
+    /// Routes with whole-segment parameters, independent of Nitro registration order.
+    templates: Vec<(Vec<String>, String, T)>,
     nodes: Vec<Node>,
     statics: HashMap<String, usize>,
     entries: Vec<Entry<T>>,
@@ -354,6 +356,7 @@ impl<T: Clone + Ord> Default for Router<T> {
 impl<T: Clone + Ord> Router<T> {
     pub fn new() -> Self {
         Router {
+            templates: Vec::new(),
             nodes: vec![Node::new(Kind::Normal)],
             statics: HashMap::new(),
             entries: Vec::new(),
@@ -361,6 +364,14 @@ impl<T: Clone + Ord> Router<T> {
             matcher: OnceCell::new(),
             alphabet: OnceCell::new(),
         }
+    }
+
+    pub(super) fn add_template(&mut self, path: &str, method: String, handler: T) {
+        self.templates.push((
+            path.split('/').map(str::to_owned).collect(),
+            method,
+            handler,
+        ));
     }
 
     /// h3's `router.use(path, handler, method)`; `None` registers it for every method.
@@ -583,12 +594,35 @@ impl<T: Clone + Ord> Router<T> {
             complete: true,
         };
         let mut shapes = Vec::new();
-        if !shapes_of(pieces, self.alphabet().len() + 2, &mut shapes) {
+        let depth = self
+            .templates
+            .iter()
+            .map(|(parts, _, _)| parts.len())
+            .max()
+            .unwrap_or_default();
+        if !shapes_of(pieces, depth.max(self.alphabet().len() + 2), &mut shapes) {
             r.complete = false;
             return r;
         }
         let mut budget = MAX_TRIES;
         for shape in &shapes {
+            for (parts, verb, handler) in &self.templates {
+                if verb == &method
+                    && parts.len() == shape.len()
+                    && parts.iter().zip(shape).all(|(part, section)| {
+                        if part == "{}" {
+                            !section.is_empty()
+                        } else {
+                            fits(section, part)
+                        }
+                    })
+                {
+                    r.handlers.insert(handler.clone());
+                }
+            }
+            if self.entries.is_empty() {
+                continue;
+            }
             let n = shape.len();
             let last = &shape[n - 1];
             // radix3 strips one trailing slash: an empty last section makes the shorter path.

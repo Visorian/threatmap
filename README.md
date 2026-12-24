@@ -69,7 +69,7 @@ In this example, `flows --check` exits with `1`. The diff names `no-direct-payme
 
 ### Check scan coverage
 
-Run `threatmap graph --repo .` and look for the routes and calls you expect. The [built-in presets](docs/interface-graph.md#built-in-presets) recognize Nitro and Nuxt routes, Dapr invocations, OpenAPI documents, Kubernetes `HTTPRoute` resources and shared contracts. Configure [conventions](docs/conventions.md) for Go operation tables, custom clients, guards, gateways and allow lists.
+Run `threatmap graph --repo .` and look for the routes and calls you expect. The [built-in presets](docs/interface-graph.md#built-in-presets) recognize [Rust Axum and Python FastAPI routes](docs/extraction.md#rust-and-python), Nitro and Nuxt routes, Dapr invocations, OpenAPI documents, Kubernetes `HTTPRoute` resources and shared contracts. Configure [conventions](docs/conventions.md) for Go operation tables, custom clients, guards, gateways and allow lists.
 
 The `[[clients]]` configuration above resolves service IDs within one repository. Across repositories, Threatmap matches operation names, request paths and shared contracts. For example, trace a Go client's `charge` operation to the API route at tag `v2`. You can also load a [portable graph](docs/interface-graph.md#portable-graph-files) in place of a checkout, or read [a source archive or directory](docs/interface-graph.md#source-archives-and-directories) where Git is not available.
 
@@ -104,7 +104,7 @@ Threatmap uses the target branch's policy to judge both revisions. One scan retu
 
 A pass covers the files and call patterns the scanner understands. Check [input coverage](docs/interface-graph.md#input-coverage) and run the tests for runtime controls. For a job that blocks only new findings, use [`diff --fail-on-new`](docs/ci.md#pull-request-checks-and-interface-diff).
 
-When upgrading to graph rules v15, rebuild saved snapshots and [republish portable graphs](docs/ci.md#upgrading-across-format-changes).
+When upgrading to graph rules v16, rebuild saved snapshots and [republish portable graphs](docs/ci.md#upgrading-across-format-changes).
 
 ## Can a ticket be used twice?
 

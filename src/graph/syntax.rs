@@ -197,17 +197,25 @@ impl<'t> Node<'t> {
 /// out of stack would end the process, and no error could be reported. A text of several
 /// megabytes the system has no such stack for counts as broken.
 pub fn parse(src: &str, jsx: bool) -> Tree {
+    with_parse_stack(src, || lowered(src, jsx)).unwrap_or_else(|| Tree {
+        broken: true,
+        ..lowered("", jsx)
+    })
+}
+
+/// Parse and visit recursive syntax trees on a stack sized for the input.
+/// Return no result if the system cannot allocate the thread.
+pub(super) fn with_parse_stack<T: Send>(src: &str, parse: impl FnOnce() -> T + Send) -> Option<T> {
     std::thread::scope(|s| {
         let parsing = std::thread::Builder::new()
             .stack_size(STACK + src.len() * STACK_PER_BYTE)
-            .spawn_scoped(s, || lowered(src, jsx));
-        match parsing {
-            Ok(t) => t.join().unwrap_or_else(|p| std::panic::resume_unwind(p)),
-            Err(_) => Tree {
-                broken: true,
-                ..lowered("", jsx)
-            },
-        }
+            .spawn_scoped(s, parse)
+            .ok()?;
+        Some(
+            parsing
+                .join()
+                .unwrap_or_else(|p| std::panic::resume_unwind(p)),
+        )
     })
 }
 
