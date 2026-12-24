@@ -1984,3 +1984,61 @@ fn allow_list_keys_are_decoded_and_malformed_grants_are_reported() {
     assert_eq!(r["calls_without_allowance"]["count"], 0);
     assert_eq!(r["unresolved"]["count"], 1, "{r}");
 }
+
+#[test]
+fn partial_web_routes_cannot_clear_a_forbidden_service_call() {
+    let tmp = TempDir::new("web-partial");
+    let repo = tmp.path("shop");
+    init(&repo, CONVENTIONS);
+    service(&repo, "catalog");
+    // The dynamic call might also reach this allowed route.
+    write(&repo, "services/catalog/routes/v1/entries.get.ts", HANDLER);
+    write(
+        &repo,
+        "services/catalog/routes/a.get.ts",
+        &calling("ledger", "/v1/entries"),
+    );
+    write(
+        &repo,
+        "services/catalog/routes/b.get.ts",
+        "export default () => callService(choose(), '/v1/entries')",
+    );
+    write(
+        &repo,
+        "ledger/pyproject.toml",
+        "[project]\nname = 'ledger'\n",
+    );
+    write(
+        &repo,
+        "ledger/api.py",
+        r#"from fastapi import FastAPI, APIRouter
+app = FastAPI()
+router = APIRouter()
+@app.get("/health")
+def health(): pass
+@router.get("/entries")
+def entries(): pass
+app.include_router(router, prefix="/v1")
+"#,
+    );
+    write(
+        &repo,
+        ".threatmap-checks.toml",
+        r#"[[rules]]
+id = "no-ledger"
+kind = "forbid"
+from = ["service:catalog"]
+to = ["service:ledger"]
+"#,
+    );
+    commit_all(&repo, "partly known service");
+    let (_, r) = report(&["--repo", &p(&repo)]);
+    let mut statuses: Vec<_> = r["rules"]["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|item| item["status"].as_str().unwrap())
+        .collect();
+    statuses.sort_unstable();
+    assert_eq!(statuses, ["unproven", "violation"], "{r}");
+}

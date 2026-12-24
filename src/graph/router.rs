@@ -366,6 +366,12 @@ impl<T: Clone + Ord> Router<T> {
         }
     }
 
+    /// Axum and FastAPI may mount routes under prefixes the graph cannot read.
+    /// A miss only rules out a service when its route table is exhaustive.
+    pub(crate) fn exhaustive(&self) -> bool {
+        self.templates.is_empty()
+    }
+
     pub(super) fn add_template(&mut self, path: &str, method: String, handler: T) {
         self.templates.push((
             path.split('/').map(str::to_owned).collect(),

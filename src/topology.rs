@@ -605,7 +605,7 @@ fn resolve(t: &Topology, w: &World) -> Vec<Named> {
 struct Code<'a> {
     w: &'a World,
     routers: Vec<BTreeMap<String, Router<usize>>>,
-    /// Services of no known route: a request no known route serves may still reach them.
+    /// Services with missing or partial route tables may still serve an unmatched request.
     routeless: BTreeSet<Subject>,
     implemented: BTreeSet<(usize, &'a str)>,
 }

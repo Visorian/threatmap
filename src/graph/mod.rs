@@ -555,7 +555,7 @@ fn target(
         why,
         Some(Candidates {
             routes: routes.iter().map(|&r| g.nodes[r].key.clone()).collect(),
-            complete: found.complete,
+            complete: found.complete && router.exhaustive(),
             request: None,
         }),
     ))
