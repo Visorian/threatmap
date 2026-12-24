@@ -18,6 +18,7 @@ pub mod openapi;
 pub mod router;
 mod syntax;
 pub mod ts;
+mod web;
 
 use router::{Piece, Router};
 use std::borrow::Cow;
@@ -27,9 +28,9 @@ use tree_sitter::{Language, Parser, Tree};
 
 /// Rules and what they extract; recorded in the snapshot with the graph, beside the conventions
 /// they were given.
-pub const DESCRIPTION: &str = "interface graph v15 (type-only re-exports of whole modules, tuple labels, tagged templates with type arguments and raw escapes, input coverage, requested route identity, Dapr options and imported URLs and headers, gateway matches and filters, resolved scopes, Go package scopes; calls matched as h3/radix3 route; repository conventions \
+pub const DESCRIPTION: &str = "interface graph v16 (Rust Axum and Python FastAPI routes and configured clients, type-only re-exports of whole modules, tuple labels, tagged templates with type arguments and raw escapes, input coverage, requested route identity, Dapr options and imported URLs and headers, gateway matches and filters, resolved scopes, Go package scopes; Nitro calls matched as h3/radix3 routes; repository conventions \
 from .threatmap.toml; unresolved sites with their enclosing function and candidate routes, an \
-invocation whose app id is not a literal with those its path reaches in any service): route.nitro, route.reexport, invoke.client, invoke.dapr-header, invoke.dapr-url, \
+invocation whose app id is not a literal with those its path reaches in any service): route.axum, route.fastapi, route.nitro, route.reexport, invoke.client, invoke.dapr-header, invoke.dapr-url, \
 invoke.wrapper (up to three hops), http.client, operation.define, operation.route, acl.callers, keys.trust, \
 openapi.operation, openapi.serve, openapi.names-operation, openapi.client, go.operation, go.operation-use, \
 go.command-map, contract.file, gateway.route, gateway.httproute (gateways expose the routes of \
@@ -198,6 +199,8 @@ pub mod skip {
     pub const INVALID_UTF8: &str = "invalid UTF-8";
     pub const UNPARSED_MIDDLEWARE: &str = "middleware outside parsed sources";
     pub const SCRIPT_SYNTAX: &str = "script syntax error";
+    pub const RUST_SYNTAX: &str = "Rust syntax error";
+    pub const PYTHON_SYNTAX: &str = "Python syntax error";
     pub const GO_SYNTAX: &str = "Go syntax error";
     pub const PACKAGE_MANIFEST: &str = "invalid package manifest";
     pub const HTTPROUTE_YAML: &str = "invalid HTTPRoute YAML";
@@ -212,7 +215,8 @@ pub mod skip {
             NON_UTF8_PATH => "non_utf8_path",
             INVALID_UTF8 => "invalid_utf8",
             UNPARSED_MIDDLEWARE => "unparsed_middleware",
-            SCRIPT_SYNTAX | GO_SYNTAX | PACKAGE_MANIFEST | HTTPROUTE_YAML => "syntax_error",
+            SCRIPT_SYNTAX | GO_SYNTAX | RUST_SYNTAX | PYTHON_SYNTAX | PACKAGE_MANIFEST
+            | HTTPROUTE_YAML => "syntax_error",
             _ if text.ends_with(" byte limit") => "size_limit",
             _ => "other",
         }
@@ -246,6 +250,25 @@ impl Graph {
         self.index.insert(n.key.clone(), self.nodes.len());
         self.nodes.push(n);
         self.nodes.len() - 1
+    }
+
+    fn module(&mut self, path: &str, text: &str, service: Option<String>) -> usize {
+        self.node(Node {
+            kind: "module".into(),
+            key: format!("module:{path}"),
+            service,
+            method: None,
+            path: None,
+            name: None,
+            blob: None,
+            cite: Cite {
+                file: path.to_owned(),
+                start: 1,
+                end: line_count(text),
+            },
+            rule: "module".into(),
+            detail: String::new(),
+        })
     }
 
     pub fn find(&self, key: &str) -> Option<usize> {
@@ -452,13 +475,12 @@ pub fn parse_template(path: &str) -> Vec<Seg> {
         .collect()
 }
 
-/// The routers of a graph's services: each service's `route.nitro` nodes, which are created in
-/// the order Nitro registers their files, added with their Nitro route (the node's detail) and
-/// method.
+/// Service routes, in Nitro registration order for file routes. Axum and FastAPI
+/// templates can overlap, so retain every matching handler.
 pub fn routers(g: &Graph) -> BTreeMap<String, Router<usize>> {
     let mut out: BTreeMap<String, Router<usize>> = BTreeMap::new();
     for (i, n) in g.nodes.iter().enumerate() {
-        if n.kind != "route" || n.rule != "route.nitro" {
+        if n.kind != "route" {
             continue;
         }
         let Some(s) = &n.service else { continue };
@@ -467,11 +489,76 @@ pub fn routers(g: &Graph) -> BTreeMap<String, Router<usize>> {
             .as_deref()
             .filter(|m| *m != "*")
             .map(|m| m.to_ascii_lowercase());
-        out.entry(s.clone())
-            .or_default()
-            .add(&n.detail, method.as_deref(), i);
+        let router = out.entry(s.clone()).or_default();
+        match n.rule.as_str() {
+            "route.nitro" => router.add(&n.detail, method.as_deref(), i),
+            "route.axum" | "route.fastapi" => {
+                if let (Some(path), Some(method)) = (&n.path, method) {
+                    router.add_template(path, method, i);
+                }
+            }
+            _ => {}
+        }
     }
     out
+}
+
+/// Why a call several routes could serve gets no edge, naming them.
+fn candidates(g: &Graph, routes: &[usize]) -> String {
+    format!(
+        "{} routes could serve it: {}",
+        routes.len(),
+        routes
+            .iter()
+            .map(|&r| {
+                let node = &g.nodes[r];
+                let cite = &node.cite;
+                if node.rule == "route.nitro" {
+                    cite.file.clone()
+                } else {
+                    format!("{}:{}", cite.file, cite.start)
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(", ")
+    )
+}
+
+/// A named service call needs one known handler. Preserve candidate keys for checks
+/// when the destination is ambiguous.
+fn target(
+    g: &Graph,
+    routers: &BTreeMap<String, Router<usize>>,
+    service: &str,
+    method: &str,
+    pieces: &[Piece],
+) -> Result<usize, (String, Option<Candidates>)> {
+    let Some(router) = routers.get(service) else {
+        return Err((
+            format!("no route files are known for app id {service:?}"),
+            None,
+        ));
+    };
+    let found = router.reach(method, pieces);
+    let routes: Vec<usize> = found.handlers.into_iter().collect();
+    let why = match routes.as_slice() {
+        [_, _, ..] if !found.complete => format!("at least {}", candidates(g, &routes)),
+        _ if !found.complete => "too many concrete paths to try".into(),
+        [r] => return Ok(*r),
+        [] => format!(
+            "no route of {service} serves {method} {}",
+            render_pieces(pieces)
+        ),
+        many => candidates(g, many),
+    };
+    Err((
+        why,
+        Some(Candidates {
+            routes: routes.iter().map(|&r| g.nodes[r].key.clone()).collect(),
+            complete: found.complete && router.exhaustive(),
+            request: None,
+        }),
+    ))
 }
 
 /// The routes of `routers` some path of the form `pieces` reaches with `method`, and whether
@@ -554,16 +641,9 @@ pub fn is_catch_all(path: &str) -> bool {
     parse_template(path).last() == Some(&Seg::Rest)
 }
 
-/// Whether a path is a test or fixture, as the corpus filter decides it.
+/// The graph also skips fixture directories outside test trees.
 pub fn is_test(path: &str) -> bool {
-    let name = path.rsplit('/').next().unwrap_or(path);
-    path.contains(".test.")
-        || path.contains(".spec.")
-        || name.ends_with("_test.go")
-        || path.contains("__tests__")
-        || path
-            .split('/')
-            .any(|seg| matches!(seg, "test" | "tests" | "e2e" | "testdata" | "fixtures"))
+    crate::files::is_test(path) || path.split('/').any(|seg| seg == "fixtures")
 }
 
 /// Whether the graph rules read this tracked path (besides seeing that it exists).
@@ -594,6 +674,7 @@ pub fn wants(path: &str, conv: &Conventions, httproute: impl Fn(&str) -> bool) -
         && !name.ends_with(".d.ts")
         && !name.ends_with(".min.js");
     code || ext == "go"
+        || web::wanted(name, conv)
         || name == "go.mod"
         || name == "package.json"
         || (name.starts_with("openapi") && matches!(ext, "json" | "yaml" | "yml"))
@@ -932,7 +1013,9 @@ pub fn extract(
     let mods = ts::modules(&files);
     let mut cx = ts::Ctx::new(&packages, &mods, conv, threads, None);
     cx.read_imports(&mut g, paths);
+    let calls = web::routes(&mut g, &by_path, conv, threads);
     cx.route_nodes(&mut g, paths);
+    web::connect(&mut g, &cx.routers, calls);
     cx.reexports(&mut g);
     cx.defined_operations(&mut g);
     let ops = if conv.enabled(Preset::Openapi) {

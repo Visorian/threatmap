@@ -200,11 +200,11 @@ pub fn below<'a>(paths: &'a [String], prefix: &str) -> &'a [String] {
     &rest[..rest.partition_point(|p| p.starts_with(prefix))]
 }
 
-fn dir_of(path: &str) -> &str {
+pub(super) fn dir_of(path: &str) -> &str {
     path.rsplit_once('/').map_or("", |(d, _)| d)
 }
 
-fn join(dir: &str, rest: &str) -> String {
+pub(super) fn join(dir: &str, rest: &str) -> String {
     if dir.is_empty() {
         rest.to_string()
     } else {
@@ -255,6 +255,16 @@ fn get_path<'a>(j: &'a J, path: &[&str]) -> Option<&'a J> {
 
 fn ident(c: char) -> bool {
     c.is_ascii_alphanumeric() || c == '_' || c == '$'
+}
+
+pub(super) fn service_id(
+    files: &BTreeMap<&str, &SourceFile>,
+    dir: &str,
+    conv: &Conventions,
+) -> Option<String> {
+    let id = conv.services.id.as_ref()?;
+    let file = files.get(join(dir, &id.file).as_str())?;
+    id_in(&file.text, &id.key)
 }
 
 /// The service id a package's id file names: the first string literal after `key` on its line,
@@ -365,11 +375,7 @@ pub fn packages(
         let mut route_roots = Vec::new();
         if server {
             let base = dir.rsplit('/').next().unwrap_or(&dir).to_string();
-            let from_env = conv.services.id.as_ref().and_then(|k| {
-                files
-                    .get(join(&dir, &k.file).as_str())
-                    .and_then(|f| id_in(&f.text, &k.key))
-            });
+            let from_env = service_id(files, &dir, conv);
             let alias = || {
                 let mut ext = app_ids
                     .iter()

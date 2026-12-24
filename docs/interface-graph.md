@@ -88,7 +88,7 @@ An archive or a directory does not record the commits of submodules. Write both 
 
 ### Input coverage
 
-Rebuild snapshots and republish portable graphs for graph rules v15. The graph header and each entry in `flows --json`'s `repos` include `coverage`. The diff JSON includes repository lists for both revisions under `coverage.base` and `coverage.head`.
+Rebuild snapshots and republish portable graphs for graph rules v16. The graph header and each entry in `flows --json`'s `repos` include `coverage`. The diff JSON includes repository lists for both revisions under `coverage.base` and `coverage.head`.
 
 - `tracked` counts regular Git blobs. Symlinks and submodules are outside that count.
 - `selected` counts paths chosen by the graph rules. `read` counts the selected files whose contents were read.
@@ -103,6 +103,8 @@ Public frameworks and specifications run as built-in presets. Without a `presets
 | Preset | What it reads |
 | --- | --- |
 | `nitro` | Nitro and Nuxt server packages (`nitro.config.*`, `nuxt.config.*`), file routes under `routes`, `api`, `server/routes`, and `server/api`, re-exported handlers, and auto-imports, matched with h3 and radix3 semantics |
+| `axum` | [Rust](extraction.md#rust-and-python) router builders and HTTP method registrations |
+| `fastapi` | [Python](extraction.md#rust-and-python) route decorators on local apps and routers |
 | `dapr` | Dapr service invocations via `dapr-app-id` headers or `/v1.0/invoke/<app id>/method/<path>` URLs |
 | `openapi` | OpenAPI documents (`openapi*.json\|yaml`, or JSON and YAML under an `openapi` directory), routes serving their operations, and client objects calling them |
 | `contracts` | Files under contract directories, paired across repositories by Git blob ID |
@@ -115,6 +117,7 @@ Each node, edge, and unresolved site records the rule that produced it.
 | Rule | What it records |
 | --- | --- |
 | `route.nitro`, `route.reexport` | Route files and re-exported handlers. Calls reach the requested route first, then its handler |
+| `route.axum`, `route.fastapi` | HTTP methods and paths cited at the Rust registration or Python decorator |
 | `invoke.client` | Calls to client functions configured in `[[clients]]` |
 | `invoke.dapr-header`, `invoke.dapr-url` | Dapr invocations by header or URL. Threatmap follows named and namespace imports, checks `url`, `baseURL` and direct batch entries, and joins a relative request path to the `baseURL` in its options |
 | `invoke.wrapper` | Invocations whose service, method, or path comes from callers, followed up to three calls out |

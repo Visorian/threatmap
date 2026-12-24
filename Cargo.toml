@@ -19,11 +19,16 @@ oxc_parser = "=0.164.0"
 oxc_span = "=0.164.0"
 oxc_syntax = "=0.164.0"
 pollster = { version = "1", optional = true }
+proc-macro2 = { version = "1", features = ["span-locations"] }
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls"], optional = true }
+ruff_python_ast = "=0.0.25"
+ruff_python_parser = "=0.0.25"
+ruff_text_size = "=0.0.25"
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
 sha1 = { version = "0.11.0", default-features = false }
 sha2 = "0.11.3"
+syn = { version = "3", features = ["full", "visit"] }
 tar = { version = "0.4.47", default-features = false }
 tiktoken-rs = { version = "0.12", optional = true }
 toml = { version = "1.2.3", default-features = false, features = ["std", "serde", "parse"] }

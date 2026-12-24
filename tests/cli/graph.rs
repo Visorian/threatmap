@@ -1366,3 +1366,180 @@ axios.create({ baseURL: 'http://localhost:3500/v1.0/invoke' })
         .collect();
     assert_eq!(calls, [5, 6, 7]);
 }
+
+#[test]
+fn axum_and_fastapi_handlers_link_across_languages_and_enforce_boundaries() {
+    let tmp = TempDir::new("web");
+    let repo = tmp.path("shop");
+    checks::init(
+        &repo,
+        r#"[[clients]]
+function = "send_request"
+service = 0
+path = 1
+options = 2
+"#,
+    );
+    write(&repo, "store/Cargo.toml", "[package]\nname = 'catalog'\n");
+    write(
+        &repo,
+        "store/src/main.rs",
+        r#"use axum::{routing::get, Router};
+unsafe extern "C" { safe fn abs(x: i32) -> i32; }
+mod routes {
+    use super::*;
+    fn routes() -> Router {
+        Router::new().route("/items/{id}", get(item).post(update))
+    }
+    async fn item() {
+        send_request("ledger", "/entries", Options { method: "POST" }).await;
+    }
+    async fn update() {}
+}
+#[cfg(test)]
+impl Sample { fn check() { send_request("ledger", "/fake"); } }
+impl Client {
+    #[cfg(test)]
+    fn check() { send_request("ledger", "/fake"); }
+}
+#[cfg(test)]
+mod tests { fn check() { send_request("ledger", "/fake"); } }
+"#,
+    );
+    write(
+        &repo,
+        "accounts/pyproject.toml",
+        "[project]\nname = 'ledger'\n",
+    );
+    write(
+        &repo,
+        "accounts/api.py",
+        r#"from fastapi import FastAPI
+app: FastAPI = FastAPI()
+type Rows[T = int] = list[T]
+@app.post("/entries")
+async def create():
+    return await send_request("catalog", "/items/7")
+@app.get("/entries")
+def create():
+    return send_request("catalog", path)
+"#,
+    );
+    write(
+        &repo,
+        ".threatmap-checks.toml",
+        r#"[[rules]]
+id = "no-writes"
+kind = "forbid"
+from = ["service:catalog"]
+to = ["service:ledger"]
+reach = "direct"
+"#,
+    );
+    commit_all(&repo, "cross-language clients");
+    let g = Lines::of(&repo);
+    let route = |service: &str, method: &str, path: &str| {
+        &g.nodes
+            .iter()
+            .find(|n| {
+                n["kind"] == "route"
+                    && n["service"] == service
+                    && n["method"] == method
+                    && n["path"] == path
+            })
+            .unwrap_or_else(|| panic!("{service} {method} {path}: {:?}", g.nodes))["key"]
+    };
+    let item = route("catalog", "GET", "/items/{}");
+    let create = route("ledger", "POST", "/entries");
+    assert_ne!(item, route("catalog", "POST", "/items/{}"));
+    for (file, line, src, dst) in [
+        ("store/src/main.rs", 9, item, create),
+        ("accounts/api.py", 6, create, item),
+    ] {
+        let edges = g.edges("invoke.client", file);
+        assert_eq!(edges.len(), 1, "{edges:?}");
+        assert_eq!(&edges[0]["src"], src);
+        assert_eq!(&edges[0]["dst"], dst);
+        assert_eq!(edges[0]["lines"], serde_json::json!([line, line]));
+    }
+    assert_eq!(g.unresolved.len(), 1, "{:?}", g.unresolved);
+    assert_eq!(g.unresolved[0]["file"], "accounts/api.py");
+    let (status, report) = checks::report(&["--repo", repo.to_str().unwrap()]);
+    assert_eq!(status, 1, "{report}");
+    assert!(
+        checks::listed(&report, "rules", "items")
+            .iter()
+            .any(|id| id.starts_with("rule:shop/no-writes:violation:")),
+        "{report}"
+    );
+}
+
+#[test]
+fn web_routes_preserve_ambiguity_and_ignore_unrelated_decorators_and_test_paths() {
+    let tmp = TempDir::new("web-overlap");
+    let repo = tmp.path("shop");
+    checks::init(&repo, checks::CONVENTIONS);
+    checks::service(&repo, "front");
+    write(
+        &repo,
+        "services/front/routes/shop.get.ts",
+        &checks::calling("orders", "/v1/items/new"),
+    );
+    write(&repo, "pyproject.toml", "[project]\nname = 'orders'\n");
+    write(
+        &repo,
+        "views.py",
+        r#"from fastapi import APIRouter
+api = APIRouter(prefix="/v1")
+@api.get("/items/{id}")
+def details(): pass
+@api.get("/items/new")
+def latest(): pass
+@api.get("/items/{sku}")
+def by_sku(): pass
+@cache.get("/hidden")
+def hidden(): pass
+# callService("orders", "/ignored")
+"#,
+    );
+    write(&repo, "test_views.py", "broken(");
+    write(&repo, "tests/api.rs", "fn invalid(");
+    write(&repo, "broken.py", "def read(:");
+    write(&repo, "src/broken.rs", "fn read( {");
+    commit_all(&repo, "overlapping paths");
+    let graph = syntax::graph(&repo);
+    assert_eq!(syntax::skipped(&graph), ["broken.py", "src/broken.rs"]);
+    let g = Lines::of(&repo);
+    assert_eq!(
+        g.nodes
+            .iter()
+            .filter(|n| n["rule"] == "route.fastapi")
+            .count(),
+        3
+    );
+    assert!(g.edges.iter().all(|e| e["kind"] != "calls"));
+    assert_eq!(g.unresolved.len(), 1, "{:?}", g.unresolved);
+    assert_eq!(
+        g.unresolved[0]["candidates"]["routes"]
+            .as_array()
+            .unwrap()
+            .len(),
+        3
+    );
+}
+
+#[test]
+fn nested_rust_references_fit_the_parser_stack() {
+    let tmp = TempDir::new("web-nested");
+    let repo = tmp.path("shop");
+    checks::init(&repo, "");
+    write(
+        &repo,
+        "src/main.rs",
+        &format!("fn read(v: {}u8) {{}}", "&".repeat(1024)),
+    );
+    commit_all(&repo, "nested references");
+    let graph = syntax::graph(&repo);
+    assert_eq!(graph[0]["coverage"]["read"], 1);
+    assert!(syntax::skipped(&graph).is_empty());
+}

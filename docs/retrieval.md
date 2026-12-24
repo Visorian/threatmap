@@ -29,11 +29,11 @@ By default, `index` chunks files into windows of up to 2000 characters (`--max-c
 
 The built-in corpus filter includes:
 
-- Source and documentation files with extensions `ts`, `tsx`, `js`, `mjs`, `vue`, `sql`, `yaml`, `yml`, `sh`, `bicep`, `bicepparam`, `md`, `nix`, `go`, and `toml`.
+- Source and documentation files with extensions `ts`, `tsx`, `js`, `mjs`, `vue`, `sql`, `yaml`, `yml`, `sh`, `bicep`, `bicepparam`, `md`, `nix`, `go`, `rs`, `py`, and `toml`.
 - `Dockerfile*` files.
 - JSON files matching `openapi*.json`, `*.schema.json`, `package.json`, or any JSON inside a contract directory (`contracts` by default).
 
-The filter excludes `.threatmap.toml`, `.d.ts`, `.min.js`, lockfiles (`*.lock.json`, `package-lock.json`, `npm-shrinkwrap.json`), `/i18n/locales/`, directories named `node_modules`, `dist`, `generated`, or `vendor`, and test or fixture paths (`.test.`, `.spec.`, `_test.go`, `__tests__`, `test`, `tests`, `e2e`, `testdata`). Pass `--include-tests` to include tests and fixtures, or configure `[corpus]` `include` and `exclude` globs in [`.threatmap.toml`](conventions.md).
+The filter excludes `.threatmap.toml`, `.d.ts`, `.min.js`, lockfiles (`*.lock.json`, `package-lock.json`, `npm-shrinkwrap.json`), `/i18n/locales/`, directories named `node_modules`, `dist`, `generated`, or `vendor`, and test or fixture paths (`.test.`, `.spec.`, `_test.go`, `test_*.py`, `*_test.py`, `__tests__`, `test`, `tests`, `e2e`, `testdata`). Pass `--include-tests` to include tests and fixtures, or configure `[corpus]` `include` and `exclude` globs in [`.threatmap.toml`](conventions.md).
 
 ## Asking questions and describing changes
 

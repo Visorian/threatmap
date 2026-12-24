@@ -57,6 +57,10 @@ pub struct Conventions {
 pub enum Preset {
     /// Nitro and Nuxt server packages, their file routes and auto-imports, matched as radix3.
     Nitro,
+    /// Rust Axum router registrations.
+    Axum,
+    /// Python FastAPI route decorators.
+    Fastapi,
     /// Dapr service invocation: the `dapr-app-id` header and `/v1.0/invoke/<app>/method/...`.
     Dapr,
     /// OpenAPI documents, the routes serving them and the clients calling them.

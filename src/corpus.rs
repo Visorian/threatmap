@@ -35,6 +35,8 @@ const EXTENSIONS: &[&str] = &[
     "md",
     "nix",
     "go",
+    "rs",
+    "py",
 ];
 
 /// Whether a tracked path is indexed. Beyond source and docs this takes `Dockerfile*`, TOML, and
@@ -58,18 +60,11 @@ pub fn included(path: &str, tests: bool, conv: &Conventions) -> bool {
         || conv.corpus.include.iter().any(|g| glob(g, path));
     let lockfile =
         name.ends_with(".lock.json") || matches!(name, "package-lock.json" | "npm-shrinkwrap.json");
-    let test = path.contains(".test.")
-        || path.contains(".spec.")
-        || name.ends_with("_test.go")
-        || path.contains("__tests__")
-        || path
-            .split('/')
-            .any(|seg| matches!(seg, "test" | "tests" | "e2e" | "testdata"));
     let excluded = path == conventions::FILE
         || path.ends_with(".d.ts")
         || path.ends_with(".min.js")
         || lockfile
-        || (test && !tests)
+        || (!tests && crate::files::is_test(path))
         || path.contains("/i18n/locales/")
         || conv.corpus.exclude.iter().any(|g| glob(g, path))
         || dirs().any(|seg| matches!(seg, "node_modules" | "dist" | "generated" | "vendor"));
@@ -191,10 +186,18 @@ mod tests {
     use crate::conventions::Conventions;
 
     #[test]
-    fn go_sources_are_indexed_and_go_tests_only_with_tests() {
+    fn source_files_are_indexed_and_tests_only_on_request() {
         let conv = Conventions::default();
-        assert!(included("pkg/kiln/glaze.go", false, &conv));
-        for path in ["pkg/kiln/glaze_test.go", "pkg/glaze/testdata/sample.go"] {
+        for path in ["pkg/kiln/glaze.go", "src/glaze.rs", "kiln/glaze.py"] {
+            assert!(included(path, false, &conv), "{path}");
+        }
+        for path in [
+            "pkg/kiln/glaze_test.go",
+            "pkg/glaze/testdata/sample.go",
+            "tests/kiln.rs",
+            "kiln/test_glaze.py",
+            "kiln/glaze_test.py",
+        ] {
             assert!(!included(path, false, &conv), "{path}");
             assert!(included(path, true, &conv), "{path}");
         }

@@ -64,7 +64,7 @@ pub fn extract(
     // Routes by the directory of the service package they belong to.
     let mut routes: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
     for (i, n) in g.nodes.iter().enumerate() {
-        if n.kind == "route"
+        if n.rule == "route.nitro"
             && let Some(p) = packages.of(&n.cite.file)
         {
             routes.entry(&p.dir).or_default().push(i);

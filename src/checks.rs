@@ -983,8 +983,7 @@ pub fn evaluate(
         sites
     });
     let has_imports = LazyCell::new(|| w.links.iter().any(|l| l.kind == "imports"));
-    // Services no loaded repository knows a route of: a complete candidate list cannot rule
-    // them out as the callee of a site whose callee is unknown.
+    // A list of matching routes cannot exclude services whose routes are only partly known.
     let routeless = LazyCell::new(|| {
         let routed = routed_services(routers);
         w.repos
@@ -1468,14 +1467,17 @@ pub(crate) fn site_candidates(
     Some((out, complete))
 }
 
-/// The services owning a route of the route tables of the loaded repositories.
+/// Only services whose route tables can rule them out across all loaded repositories.
 pub(crate) fn routed_services(
     routers: &[BTreeMap<String, crate::graph::router::Router<usize>>],
 ) -> BTreeSet<&str> {
-    routers
-        .iter()
-        .flat_map(|r| r.keys())
-        .map(String::as_str)
+    let mut exhaustive = BTreeMap::new();
+    for (name, router) in routers.iter().flatten() {
+        *exhaustive.entry(name.as_str()).or_insert(true) &= router.exhaustive();
+    }
+    exhaustive
+        .into_iter()
+        .filter_map(|(name, all)| all.then_some(name))
         .collect()
 }
 
