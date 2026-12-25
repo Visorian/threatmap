@@ -1,6 +1,6 @@
 [package]
 name = "threatmap"
-version = "0.7.0"
+version = "0.8.0"
 edition = "2024"
 description = "Trace service calls, review threat models and search Git repositories with a CLI and MCP server"
 license = "Apache-2.0"
